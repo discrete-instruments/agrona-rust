@@ -357,7 +357,12 @@ impl MarkFile {
             use std::os::unix::io::AsRawFd;
             MappedFile::map_fd(file.as_raw_fd(), MapMode::ReadWrite, 0, map_len)?
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let mapped = {
+            use std::os::windows::io::AsRawHandle;
+            MappedFile::map_handle(file.as_raw_handle(), MapMode::ReadWrite, 0, map_len)?
+        };
+        #[cfg(not(any(unix, windows)))]
         let mapped = {
             drop(file);
             IoUtil::map_existing_file_range(mark_file, MapMode::ReadWrite, 0, map_len)?

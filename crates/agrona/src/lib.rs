@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+
 //! High-performance primitives, buffers, collections, and off-heap IPC data structures
 //! ported from Real Logic Agrona (`2.8.0-SNAPSHOT`).
 //!
@@ -31,57 +33,92 @@
 //! assert_eq!(received, vec![(1, b"hello agrona".to_vec())]);
 //! ```
 
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "alloc")]
 pub mod ascii_encoding;
+#[cfg(feature = "alloc")]
 pub mod bit_util;
+#[cfg(feature = "alloc")]
 pub mod buffer;
 pub mod checksum;
+#[cfg(feature = "alloc")]
 pub mod collections;
+#[cfg(feature = "alloc")]
 pub mod concurrent;
+#[cfg(feature = "std")]
 pub mod console;
+#[cfg(feature = "alloc")]
 pub mod deadline_timer_wheel;
+#[cfg(feature = "alloc")]
 pub mod error;
+#[cfg(feature = "std")]
 pub mod generation;
 pub mod hints;
+#[cfg(feature = "std")]
 pub mod io;
+#[cfg(feature = "std")]
 pub mod io_util;
 pub mod managed_resource;
+#[cfg(feature = "std")]
 pub mod mark_file;
+#[cfg(feature = "alloc")]
 pub mod sbe;
 pub mod semantic_version;
+#[cfg(feature = "alloc")]
 pub mod strings;
+#[cfg(feature = "std")]
 pub(crate) mod sys;
+#[cfg(feature = "std")]
 pub mod system_util;
+#[cfg(feature = "alloc")]
 pub mod verify;
 
+#[cfg(feature = "alloc")]
 pub use ascii_encoding::AsciiEncoding;
+#[cfg(feature = "alloc")]
 pub use bit_util::BitUtil;
+#[cfg(feature = "alloc")]
 pub use buffer::{
     AlignedBuffer, AsciiSequenceView, AtomicBuffer, ByteOrder, DirectBuffer,
     ExpandableArrayBuffer, ExpandableDirectByteBuffer, ExpandableRingBuffer, MutableDirectBuffer,
     PrintBufferUtil, UnsafeBuffer, UnsafeBufferMut, UnsafeBufferRef,
 };
 pub use checksum::{Checksum, Crc32, Crc32c};
+#[cfg(feature = "std")]
 pub use console::ContinueBarrier;
+#[cfg(feature = "alloc")]
 pub use deadline_timer_wheel::{DeadlineTimerWheel, TimeUnit};
+#[cfg(feature = "alloc")]
+pub use error::{AgronaError, AsciiNumberFormatError};
+#[cfg(feature = "std")]
 pub use error::{
-    AgronaError, AsciiNumberFormatError, CloseHelper, Closeable, DelegatingErrorHandler,
-    ErrorHandler, FnErrorHandler, ThreadAffinityError,
+    CloseHelper, Closeable, DelegatingErrorHandler, ErrorHandler, FnErrorHandler,
+    ThreadAffinityError,
 };
 pub use hints::ThreadHints;
+#[cfg(feature = "std")]
 pub use io::{
     DirectBufferDataInput, DirectBufferInputStream, DirectBufferOutputStream,
     ExpandableDirectBufferOutputStream,
 };
+#[cfg(feature = "std")]
 pub use io_util::{IoUtil, MapMode, MappedFile};
 pub use managed_resource::ManagedResource;
+#[cfg(feature = "std")]
 pub use mark_file::MarkFile;
 pub use semantic_version::SemanticVersion;
+#[cfg(feature = "alloc")]
 pub use strings::Strings;
+#[cfg(feature = "std")]
 pub use system_util::{PropertyAction, SystemUtil};
+#[cfg(feature = "alloc")]
 pub use verify::Verify;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "alloc"))]
 mod phase1_tests {
+    use alloc::vec;
     use super::*;
 
     #[test]

@@ -1,3 +1,4 @@
+#[cfg(feature = "alloc")]
 use crate::buffer::{maybe_check_bounds, DirectBuffer};
 
 const fn build_crc_tables(poly: u32) -> [[u32; 256]; 8] {
@@ -155,6 +156,7 @@ pub trait Checksum: Send + Sync {
         self.compute(data) as u32
     }
 
+    #[cfg(feature = "alloc")]
     #[inline]
     fn compute_buffer(&self, buf: &dyn DirectBuffer, offset: usize, length: usize) -> i32 {
         maybe_check_bounds(offset, length, buf.capacity());
@@ -280,7 +282,7 @@ impl Crc32 {
         }
         #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
         {
-            #[cfg(all(target_arch = "aarch64", not(target_feature = "crc")))]
+            #[cfg(all(feature = "std", target_arch = "aarch64", not(target_feature = "crc")))]
             {
                 if std::arch::is_aarch64_feature_detected!("crc") {
                     // SAFETY: feature detected above.
@@ -490,14 +492,14 @@ impl Crc32c {
             all(target_arch = "x86_64", target_feature = "sse4.2")
         )))]
         {
-            #[cfg(all(target_arch = "aarch64", not(target_feature = "crc")))]
+            #[cfg(all(feature = "std", target_arch = "aarch64", not(target_feature = "crc")))]
             {
                 if std::arch::is_aarch64_feature_detected!("crc") {
                     // SAFETY: feature detected above.
                     return unsafe { Self::compute_aarch64(data) };
                 }
             }
-            #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.2")))]
+            #[cfg(all(feature = "std", target_arch = "x86_64", not(target_feature = "sse4.2")))]
             {
                 if std::arch::is_x86_feature_detected!("sse4.2") {
                     // SAFETY: feature detected above.

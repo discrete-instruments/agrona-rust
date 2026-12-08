@@ -1,3 +1,5 @@
+use alloc::string::String;
+
 use crate::buffer::{check_bounds, DirectBuffer};
 
 const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";

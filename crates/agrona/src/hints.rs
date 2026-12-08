@@ -8,10 +8,13 @@ static SPIN_WAIT_STATE: AtomicU8 = AtomicU8::new(0);
 #[cold]
 #[inline(never)]
 fn init_spin_wait_state() -> u8 {
+    #[cfg(feature = "std")]
     let disabled = std::env::var(DISABLE_ON_SPIN_WAIT_PROP_NAME)
         .or_else(|_| std::env::var("AGRONA_DISABLE_ON_SPIN_WAIT"))
         .map(|v| v == "true")
         .unwrap_or(false);
+    #[cfg(not(feature = "std"))]
+    let disabled = false;
     let val = if disabled { 1 } else { 2 };
     match SPIN_WAIT_STATE.compare_exchange(0, val, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => val,

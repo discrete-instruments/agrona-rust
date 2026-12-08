@@ -1,35 +1,53 @@
+#[cfg(feature = "std")]
 pub mod affinity;
+#[cfg(feature = "std")]
 pub mod agent;
 pub mod broadcast;
+#[cfg(feature = "std")]
 pub mod clocks;
+#[cfg(feature = "std")]
 pub mod errors;
+#[cfg(feature = "std")]
 pub mod idle_strategy;
 pub mod queues;
 pub mod ringbuffer;
+#[cfg(feature = "std")]
 pub mod shutdown_barrier;
+#[cfg(feature = "std")]
 pub mod snowflake;
+#[cfg(feature = "std")]
 pub mod status;
 
+#[cfg(feature = "std")]
 use core::convert::Infallible;
 use core::ops::{Deref, DerefMut};
+#[cfg(feature = "std")]
 use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "std")]
 use std::error::Error;
+#[cfg(feature = "std")]
 use std::sync::Arc;
 
 use crate::buffer::UnsafeBuffer;
+#[cfg(feature = "std")]
 use crate::concurrent::status::AtomicCounter;
+#[cfg(feature = "std")]
 use crate::error::{Closeable, ErrorHandler};
 
+#[cfg(feature = "std")]
 pub use affinity::ThreadAffinity;
+#[cfg(feature = "std")]
 pub use agent::{
     Agent, AgentError, AgentId, AgentInvoker, AgentRunner, CompositeAgent, DynamicAgentStatus,
     DynamicCompositeAgent, DynamicCompositeAgentController,
 };
+#[cfg(feature = "std")]
 pub use clocks::{
     CachedEpochClock, CachedNanoClock, EpochClock, EpochMicroClock, EpochNanoClock, FnClock,
     HighResolutionClock, HighResolutionTimer, NanoClock, OffsetEpochNanoClock, SystemEpochClock,
     SystemEpochMicroClock, SystemEpochNanoClock, SystemNanoClock,
 };
+#[cfg(feature = "std")]
 pub use idle_strategy::{
     BackoffIdleStrategy, BackoffState, BusySpinIdleStrategy, ControllableIdleStrategy,
     IdleStrategy, NoOpIdleStrategy, SleepingIdleStrategy, SleepingMillisIdleStrategy,
@@ -40,7 +58,9 @@ pub use queues::{
     ManyToOneConcurrentArrayQueue, ManyToOneConcurrentLinkedQueue, MpscConsumer, MpscProducer,
     OneToOneConcurrentArrayQueue, Pipe, SpscConsumer, SpscProducer,
 };
+#[cfg(feature = "std")]
 pub use shutdown_barrier::ShutdownSignalBarrier;
+#[cfg(feature = "std")]
 pub use snowflake::{IdGenerator, SnowflakeIdGenerator};
 
 /// Cache-line aligned wrapper preventing false sharing on hot atomic fields.
@@ -143,12 +163,14 @@ where
 
 /// Error handler that increments an [`AtomicCounter`] before delegating, matching
 /// `org.agrona.concurrent.CountedErrorHandler`.
+#[cfg(feature = "std")]
 pub struct CountedErrorHandler {
     error_handler: Arc<dyn ErrorHandler>,
     error_counter: Arc<AtomicCounter>,
     is_closed: AtomicBool,
 }
 
+#[cfg(feature = "std")]
 impl CountedErrorHandler {
     pub fn new(error_handler: Arc<dyn ErrorHandler>, error_counter: Arc<AtomicCounter>) -> Self {
         Self {
@@ -169,6 +191,7 @@ impl CountedErrorHandler {
     }
 }
 
+#[cfg(feature = "std")]
 impl ErrorHandler for CountedErrorHandler {
     fn on_error(&self, err: &dyn Error) {
         if self.is_closed() {
@@ -182,6 +205,7 @@ impl ErrorHandler for CountedErrorHandler {
     }
 }
 
+#[cfg(feature = "std")]
 impl Closeable for CountedErrorHandler {
     type Error = Infallible;
 

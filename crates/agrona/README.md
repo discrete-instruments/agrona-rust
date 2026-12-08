@@ -2,14 +2,17 @@
 
 High-performance primitives, buffers, open-addressing collections, concurrent queues, and byte-for-byte wire-compatible off-heap IPC data structures ported from Real Logic [Agrona](https://github.com/real-logic/agrona) (`2.8.0-SNAPSHOT`), with zero external crate dependencies.
 
-## Features
+## Features & Platform Support
 
-- **Zero external dependencies**: Pure Rust `std` + minimal internal POSIX FFI (`src/sys.rs`), MSRV `1.80`.
-- **Wire-compatible IPC**: Exact byte offsets and atomic memory orderings for `OneToOneRingBuffer`, `ManyToOneRingBuffer`, `BroadcastTransmitter`/`BroadcastReceiver`/`CopyBroadcastReceiver`, `CountersReader`/`CountersManager`/`AtomicCounter`/`Position`/`StatusIndicator`, `DistinctErrorLog`/`ErrorLogReader`, `MarkFile`, `SnowflakeIdGenerator`, `Crc32`/`Crc32c`, and `SemanticVersion`.
-- **Cache-aware collections**: Open-addressing primitive & object hash maps/sets (`Int2IntHashMap`, `Object2ObjectHashMap` with 1-byte H2 `ctrl` tags, `IntHashSet`, `Int2ObjectCache`, O(1) `IntLruCache`/`LongLruCache`), `BitSet`, `IntArrayList`, and `IntArrayQueue`.
-- **Lock-free concurrency**: Cache-line padded (`CachePadded`) SPSC/MPSC/MPMC bounded array queues (`split()` handles), MPSC linked queue, idle strategies, `DeadlineTimerWheel`, `AgentRunner`, `OffsetEpochNanoClock`, and `ShutdownSignalBarrier`.
-- **Hardware-accelerated codecs**: `aarch64` CRC / `x86_64` SSE4.2 checksums with slicing-by-8 fallback, plus SWAR ASCII numeric codecs.
-- **Optional feature**: `disable-bounds-checks` elides redundant hot-path bounds/alignment checks on `DirectBuffer` / `MutableDirectBuffer` / `AtomicBuffer`.
+- **Zero external dependencies**: Pure Rust with internal platform FFI ([src/sys.rs](src/sys.rs)), MSRV `1.80`.
+- **Cross-platform native FFI**:
+  - **Unix / Linux / macOS / BSD**: POSIX `mmap`/`munmap`/`msync`, `clock_gettime`, `ShutdownSignalBarrier` non-blocking self-pipe `sigaction` hooks, and Linux `sched_setaffinity`/`sched_getaffinity`.
+  - **Windows**: Win32 `CreateFileMappingW`/`MapViewOfFile`/`FlushViewOfFile`/`UnmapViewOfFile`, `SetThreadAffinityMask`/`GetProcessAffinityMask`, and `SetConsoleCtrlHandler` for `ShutdownSignalBarrier`.
+- **`no_std` + `alloc` support**:
+  - `--no-default-features` (pure `core`): `checksum` (`Crc32`, `Crc32c`), `hints`, `managed_resource`, core `semantic_version`.
+  - `--no-default-features --features alloc`: `buffer`, `collections`, `concurrent::{ringbuffer, broadcast, queues}`, `deadline_timer_wheel`, `ascii_encoding`, `bit_util`, `sbe`, `verify`, `strings`, `error`.
+  - `default = ["std"]`: Full OS/threading stack (`io_util`, `mark_file`, `system_util`, `agent`, `clocks`, `errors`, `status`, `affinity`, `shutdown_barrier`).
+  - `disable-bounds-checks`: Elides hot-path bounds/alignment checks on `DirectBuffer` / `MutableDirectBuffer` / `AtomicBuffer`.
 
 ## Installation
 
@@ -17,7 +20,14 @@ Pin in `Cargo.toml`:
 
 ```toml
 [dependencies]
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.9.0" }
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.10.0" }
+```
+
+For `no_std + alloc` targets (using buffers, collections, and ring/broadcast/queue primitives without OS std):
+
+```toml
+[dependencies]
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.10.0", default-features = false, features = ["alloc"] }
 ```
 
 ## Quickstart
@@ -35,6 +45,15 @@ let count = rb.read_fn(|msg_type_id, buffer, index, length| {
     assert_eq!(&buffer.as_slice()[index..index + length], b"hello agrona");
 }, 1);
 assert_eq!(count, 1);
+```
+
+## Runnable Examples
+
+```sh
+cargo run -p agrona --example ipc_ringbuffer
+cargo run -p agrona --example agent_pipeline
+cargo run -p agrona --example broadcast_pubsub
+cargo run -p agrona --example counters_and_shutdown
 ```
 
 ## Workspace Companion Crates

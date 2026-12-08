@@ -1,5 +1,9 @@
 use core::fmt;
 
+#[cfg(feature = "alloc")]
+use alloc::{format, string::String};
+
+#[cfg(feature = "alloc")]
 use crate::error::AgronaError;
 
 /// Store and extract a semantic version packed into a 32-bit integer:
@@ -8,16 +12,18 @@ use crate::error::AgronaError;
 pub struct SemanticVersion(pub i32);
 
 impl SemanticVersion {
+    #[cfg(feature = "alloc")]
     #[inline]
     pub fn compose(major: u8, minor: u8, patch: u8) -> Result<i32, AgronaError> {
         if major == 0 && minor == 0 && patch == 0 {
             return Err(AgronaError::InvalidArgument(
-                "all parts cannot be zero".to_string(),
+                "all parts cannot be zero".into(),
             ));
         }
         Ok(((major as i32) << 16) | ((minor as i32) << 8) | (patch as i32))
     }
 
+    #[cfg(feature = "alloc")]
     #[inline]
     pub fn new(major: u8, minor: u8, patch: u8) -> Result<Self, AgronaError> {
         Self::compose(major, minor, patch).map(Self)
@@ -38,6 +44,7 @@ impl SemanticVersion {
         (version & 0xFF) as u8
     }
 
+    #[cfg(feature = "alloc")]
     #[inline]
     pub fn format(version: i32) -> String {
         format!(

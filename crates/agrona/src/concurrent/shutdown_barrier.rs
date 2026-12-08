@@ -1,4 +1,6 @@
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+#[cfg(unix)]
+use core::sync::atomic::AtomicI32;
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -289,11 +291,42 @@ impl ShutdownSignalBarrier {
             *initialized = true;
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            static HOOK_INIT: Mutex<bool> = Mutex::new(false);
+
+            unsafe extern "system" fn console_ctrl_handler(
+                ctrl_type: crate::sys::windows::Dword,
+            ) -> crate::sys::windows::Bool {
+                match ctrl_type {
+                    crate::sys::windows::CTRL_C_EVENT
+                    | crate::sys::windows::CTRL_BREAK_EVENT
+                    | crate::sys::windows::CTRL_CLOSE_EVENT
+                    | crate::sys::windows::CTRL_SHUTDOWN_EVENT => {
+                        let _ = std::panic::catch_unwind(ShutdownSignalBarrier::signal_all);
+                        1
+                    }
+                    _ => 0,
+                }
+            }
+
+            let mut initialized = HOOK_INIT.lock().expect("poisoned ShutdownSignalBarrier init");
+            if *initialized {
+                return Ok(());
+            }
+            if unsafe { crate::sys::windows::SetConsoleCtrlHandler(Some(console_ctrl_handler), 1) }
+                == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            *initialized = true;
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "OS signal hooks are only supported on Unix",
+                "OS signal hooks are only supported on Unix and Windows",
             ))
         }
     }

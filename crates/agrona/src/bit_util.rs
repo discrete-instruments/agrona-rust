@@ -1,5 +1,12 @@
+#[cfg(feature = "std")]
 use core::cell::Cell;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
 use std::collections::hash_map::RandomState;
+#[cfg(feature = "std")]
 use std::hash::{BuildHasher, Hasher};
 
 use crate::error::AgronaError;
@@ -249,6 +256,7 @@ impl BitUtil {
     }
 
     /// Generates a fast randomised 32-bit signed ID without external dependencies.
+    #[cfg(feature = "std")]
     pub fn generate_randomised_id() -> i32 {
         thread_local! {
             static STATE: Cell<u64> = Cell::new({

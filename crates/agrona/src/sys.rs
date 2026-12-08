@@ -253,3 +253,88 @@ pub mod unix {
         pub fn sched_getaffinity(pid: c_int, cpusetsize: usize, mask: *mut usize) -> c_int;
     }
 }
+
+#[cfg(windows)]
+pub mod windows {
+    use core::ffi::c_void;
+
+    pub type Handle = *mut c_void;
+    pub type Dword = u32;
+    pub type Bool = i32;
+    pub type SizeT = usize;
+    pub type UlongPtr = usize;
+    pub type HandlerRoutine = unsafe extern "system" fn(Dword) -> Bool;
+
+    pub const PAGE_READONLY: Dword = 0x02;
+    pub const PAGE_READWRITE: Dword = 0x04;
+    pub const PAGE_WRITECOPY: Dword = 0x08;
+    pub const FILE_MAP_COPY: Dword = 0x0001;
+    pub const FILE_MAP_WRITE: Dword = 0x0002;
+    pub const FILE_MAP_READ: Dword = 0x0004;
+    pub const THREAD_SET_INFORMATION: Dword = 0x0020;
+    pub const THREAD_QUERY_INFORMATION: Dword = 0x0040;
+    pub const CTRL_C_EVENT: Dword = 0;
+    pub const CTRL_BREAK_EVENT: Dword = 1;
+    pub const CTRL_CLOSE_EVENT: Dword = 2;
+    pub const CTRL_SHUTDOWN_EVENT: Dword = 6;
+
+    #[repr(C)]
+    pub struct SystemInfo {
+        pub oem_id: Dword,
+        pub page_size: Dword,
+        pub minimum_application_address: *mut c_void,
+        pub maximum_application_address: *mut c_void,
+        pub active_processor_mask: UlongPtr,
+        pub number_of_processors: Dword,
+        pub processor_type: Dword,
+        pub allocation_granularity: Dword,
+        pub processor_level: u16,
+        pub processor_revision: u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+        pub fn CreateFileMappingW(
+            h_file: Handle,
+            lp_file_mapping_attributes: *const c_void,
+            fl_protect: Dword,
+            dw_maximum_size_high: Dword,
+            dw_maximum_size_low: Dword,
+            lp_name: *const u16,
+        ) -> Handle;
+        pub fn MapViewOfFile(
+            h_file_mapping_object: Handle,
+            dw_desired_access: Dword,
+            dw_file_offset_high: Dword,
+            dw_file_offset_low: Dword,
+            dw_number_of_bytes_to_map: SizeT,
+        ) -> *mut c_void;
+        pub fn UnmapViewOfFile(lp_base_address: *const c_void) -> Bool;
+        pub fn FlushViewOfFile(
+            lp_base_address: *const c_void,
+            dw_number_of_bytes_to_flush: SizeT,
+        ) -> Bool;
+        pub fn CloseHandle(h_object: Handle) -> Bool;
+        pub fn GetCurrentThread() -> Handle;
+        pub fn GetCurrentProcess() -> Handle;
+        pub fn OpenThread(
+            dw_desired_access: Dword,
+            b_inherit_handle: Bool,
+            dw_thread_id: Dword,
+        ) -> Handle;
+        pub fn SetThreadAffinityMask(
+            h_thread: Handle,
+            dw_thread_affinity_mask: UlongPtr,
+        ) -> UlongPtr;
+        pub fn GetProcessAffinityMask(
+            h_process: Handle,
+            lp_process_affinity_mask: *mut UlongPtr,
+            lp_system_affinity_mask: *mut UlongPtr,
+        ) -> Bool;
+        pub fn SetConsoleCtrlHandler(
+            handler_routine: Option<HandlerRoutine>,
+            add: Bool,
+        ) -> Bool;
+    }
+}

@@ -37,7 +37,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -49,6 +49,12 @@ jobs:
         run: cargo test --workspace --release
       - name: Run tests with bounds checks disabled
         run: cargo test -p agrona --features disable-bounds-checks
+      - name: Check no_std and alloc feature profiles
+        run: |
+          cargo check -p agrona --no-default-features
+          cargo check -p agrona --no-default-features --features alloc
+          cargo check -p agrona --no-default-features --features "alloc,disable-bounds-checks"
+          cargo clippy -p agrona --no-default-features --features alloc -- -D warnings
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Build documentation
@@ -59,6 +65,8 @@ jobs:
         run: |
           cargo run -p agrona --example ipc_ringbuffer
           cargo run -p agrona --example agent_pipeline
+          cargo run -p agrona --example broadcast_pubsub
+          cargo run -p agrona --example counters_and_shutdown
       - name: Run quick benchmarks
         run: cargo run --release -p agrona-benchmarks -- --quick
 

@@ -1,3 +1,5 @@
+use alloc::vec::Vec;
+
 pub mod mpmc;
 pub mod mpsc;
 pub mod mpsc_linked;

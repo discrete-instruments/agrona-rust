@@ -26,6 +26,21 @@ fn os_page_size() -> usize {
     })
 }
 
+#[cfg(windows)]
+#[inline]
+fn os_allocation_granularity() -> usize {
+    *PAGE_SIZE.get_or_init(|| unsafe {
+        let mut info: crate::sys::windows::SystemInfo = core::mem::zeroed();
+        crate::sys::windows::GetSystemInfo(&mut info);
+        let gran = info.allocation_granularity as usize;
+        if gran == 0 || !gran.is_power_of_two() {
+            65_536
+        } else {
+            gran
+        }
+    })
+}
+
 /// Mapping access mode for [`IoUtil`] memory-mapped files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapMode {
@@ -90,12 +105,26 @@ impl MappedFile {
             }
             Ok(())
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            let rc = unsafe {
+                crate::sys::windows::FlushViewOfFile(
+                    self.user_ptr.as_ptr() as *const core::ffi::c_void,
+                    self.user_len,
+                )
+            };
+            if rc == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _ = synchronous;
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = synchronous;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "msync is only supported on Unix",
+                "msync is only supported on Unix and Windows",
             ))
         }
     }
@@ -164,6 +193,95 @@ impl MappedFile {
             read_only,
         })
     }
+
+    #[cfg(windows)]
+    pub(crate) fn map_handle(
+        handle: std::os::windows::io::RawHandle,
+        mode: MapMode,
+        offset: usize,
+        length: usize,
+    ) -> io::Result<Self> {
+        let read_only = mode == MapMode::ReadOnly;
+        if length == 0 {
+            // SAFETY: `ATOMIC_ALIGNMENT` is a non-zero power of 2 (8).
+            let dangling = unsafe { NonNull::new_unchecked(ATOMIC_ALIGNMENT as *mut u8) };
+            return Ok(Self {
+                mapping_ptr: dangling,
+                mapping_len: 0,
+                user_ptr: dangling,
+                user_len: 0,
+                read_only,
+            });
+        }
+
+        let gran = os_allocation_granularity();
+        let aligned_offset = offset & !(gran - 1);
+        let delta = offset - aligned_offset;
+        let mapping_len = length
+            .checked_add(delta)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap length overflow"))?;
+
+        let (protect, access) = match mode {
+            MapMode::ReadOnly => (
+                crate::sys::windows::PAGE_READONLY,
+                crate::sys::windows::FILE_MAP_READ,
+            ),
+            MapMode::ReadWrite => (
+                crate::sys::windows::PAGE_READWRITE,
+                crate::sys::windows::FILE_MAP_WRITE,
+            ),
+            MapMode::Private => (
+                crate::sys::windows::PAGE_WRITECOPY,
+                crate::sys::windows::FILE_MAP_COPY,
+            ),
+        };
+
+        let mapping = unsafe {
+            crate::sys::windows::CreateFileMappingW(
+                handle as crate::sys::windows::Handle,
+                core::ptr::null(),
+                protect,
+                0,
+                0,
+                core::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+
+        let off_u64 = aligned_offset as u64;
+        let view = unsafe {
+            crate::sys::windows::MapViewOfFile(
+                mapping,
+                access,
+                (off_u64 >> 32) as crate::sys::windows::Dword,
+                off_u64 as crate::sys::windows::Dword,
+                mapping_len,
+            )
+        };
+        if view.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                let _ = crate::sys::windows::CloseHandle(mapping);
+            }
+            return Err(err);
+        }
+        unsafe {
+            let _ = crate::sys::windows::CloseHandle(mapping);
+        }
+
+        let mapping_ptr = unsafe { NonNull::new_unchecked(view as *mut u8) };
+        let user_ptr = unsafe { NonNull::new_unchecked((view as *mut u8).add(delta)) };
+
+        Ok(Self {
+            mapping_ptr,
+            mapping_len,
+            user_ptr,
+            user_len: length,
+            read_only,
+        })
+    }
 }
 
 impl Drop for MappedFile {
@@ -174,6 +292,14 @@ impl Drop for MappedFile {
                 let _ = crate::sys::unix::munmap(
                     self.mapping_ptr.as_ptr() as *mut core::ffi::c_void,
                     self.mapping_len,
+                );
+            }
+        }
+        #[cfg(windows)]
+        if self.mapping_len > 0 {
+            unsafe {
+                let _ = crate::sys::windows::UnmapViewOfFile(
+                    self.mapping_ptr.as_ptr() as *const core::ffi::c_void,
                 );
             }
         }
@@ -416,12 +542,26 @@ impl IoUtil {
             }
             Ok(mapped)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            let mapped = MappedFile::map_handle(f.as_raw_handle(), MapMode::ReadWrite, 0, length)?;
+            drop(f);
+            if fill_with_zeros && length > 0 {
+                let mut pos = 0usize;
+                while pos < length {
+                    mapped.put_u8_plain(pos, 0);
+                    pos += BLOCK_SIZE;
+                }
+            }
+            Ok(mapped)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = fill_with_zeros;
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "mmap is only supported on Unix",
+                "mmap is only supported on Unix and Windows",
             ))
         }
     }
@@ -459,12 +599,17 @@ impl IoUtil {
             use std::os::unix::io::AsRawFd;
             MappedFile::map_fd(f.as_raw_fd(), mode, offset, length)
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            MappedFile::map_handle(f.as_raw_handle(), mode, offset, length)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = (f, offset, length);
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "mmap is only supported on Unix",
+                "mmap is only supported on Unix and Windows",
             ))
         }
     }

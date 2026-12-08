@@ -1,9 +1,9 @@
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::cell::{Cell, UnsafeCell};
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::Arc;
 
 use crate::concurrent::CachePadded;
 

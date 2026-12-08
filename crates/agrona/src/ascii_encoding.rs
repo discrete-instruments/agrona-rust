@@ -1,3 +1,5 @@
+use alloc::{format, string::String};
+
 use crate::error::AsciiNumberFormatError;
 
 pub const INT_MAX_DIGITS: usize = 10;

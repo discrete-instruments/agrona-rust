@@ -1,3 +1,4 @@
+use alloc::{boxed::Box, format, vec, vec::Vec};
 use core::mem::MaybeUninit;
 
 use crate::collections::hashing::DEFAULT_LOAD_FACTOR;
@@ -61,7 +62,7 @@ where
         // SAFETY: `MaybeUninit<V>` does not require initialization.
         unsafe { values.set_len(capacity) };
 
-        let map_req = ((capacity as f64 / DEFAULT_LOAD_FACTOR as f64).ceil() as usize).max(8) + 1;
+        let map_req = crate::collections::ceil_nonneg_usize(capacity as f64 / DEFAULT_LOAD_FACTOR as f64).max(8) + 1;
         let index = Prim2PrimHashMap::with_capacity(map_req, DEFAULT_LOAD_FACTOR, NONE)?;
 
         Ok(Self {

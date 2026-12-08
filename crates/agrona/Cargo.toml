@@ -11,5 +11,7 @@ keywords = ["agrona", "ringbuffer", "ipc", "lock-free", "off-heap"]
 categories = ["concurrency", "data-structures", "memory-management"]
 
 [features]
-default = []
+default = ["std"]
+std = ["alloc"]
+alloc = []
 disable-bounds-checks = []

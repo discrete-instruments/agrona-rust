@@ -1,3 +1,4 @@
+use alloc::format;
 use core::sync::atomic::{fence, AtomicI32, AtomicI64, Ordering};
 
 #[inline(always)]

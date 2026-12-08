@@ -1,3 +1,4 @@
+use alloc::{format, string::ToString};
 use core::sync::atomic::{fence, AtomicI64, Ordering};
 
 use crate::bit_util::{BitUtil, CACHE_LINE_LENGTH, SIZE_OF_INT, SIZE_OF_LONG};

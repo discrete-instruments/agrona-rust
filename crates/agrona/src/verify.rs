@@ -1,5 +1,8 @@
+use alloc::format;
+#[cfg(feature = "std")]
+use core::hash::Hash;
+#[cfg(feature = "std")]
 use std::collections::HashMap;
-use std::hash::Hash;
 
 use crate::error::AgronaError;
 
@@ -21,6 +24,7 @@ impl Verify {
         }
     }
 
+    #[cfg(feature = "std")]
     #[inline]
     pub fn present<'a, K: Eq + Hash + core::fmt::Debug, V>(
         map: &'a HashMap<K, V>,

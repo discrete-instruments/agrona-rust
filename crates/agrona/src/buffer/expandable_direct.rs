@@ -1,8 +1,8 @@
+use alloc::alloc::{alloc_zeroed, dealloc, realloc, Layout};
 use core::cmp::Ordering;
 use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
-use std::alloc::{alloc_zeroed, dealloc, realloc, Layout};
 
 use crate::bit_util::CACHE_LINE_LENGTH;
 use crate::buffer::{compare_slices_signed, DirectBuffer, MutableDirectBuffer};

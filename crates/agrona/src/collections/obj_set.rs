@@ -1,3 +1,4 @@
+use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
 use core::borrow::Borrow;
 use core::fmt;
 use core::hash::Hash;
@@ -216,7 +217,7 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = ((needed as f64) / (self.load_factor as f64)).ceil() as usize;
+            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
             let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
                 ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
             )
@@ -231,7 +232,7 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = ((self.size as f64) / (self.load_factor as f64)).ceil() as usize;
+        let ideal = crate::collections::ceil_nonneg_usize((self.size as f64) / (self.load_factor as f64));
         let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
             ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
         )

@@ -1,4 +1,5 @@
-use std::alloc::{alloc_zeroed, Layout};
+use alloc::alloc::{alloc_zeroed, Layout};
+use alloc::boxed::Box;
 
 /// Compact 1-bit-per-slot occupancy bitset backed by `u64` words.
 #[derive(Debug, Clone)]

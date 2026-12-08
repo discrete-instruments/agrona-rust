@@ -1,3 +1,4 @@
+use alloc::{format, vec::IntoIter, vec::Vec};
 use core::hash::{Hash, Hasher};
 use core::ops::{Index, IndexMut};
 
@@ -334,7 +335,7 @@ impl<'a, T: PrimitiveInt> IntoIterator for &'a PrimitiveArrayList<T> {
 
 impl<T: PrimitiveInt> IntoIterator for PrimitiveArrayList<T> {
     type Item = T;
-    type IntoIter = std::vec::IntoIter<T>;
+    type IntoIter = IntoIter<T>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {

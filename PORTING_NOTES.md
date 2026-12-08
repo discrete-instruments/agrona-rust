@@ -1,13 +1,13 @@
-# Agrona Rust Port (`agrona` v2.9.0)
+# Agrona Rust Port (`agrona` v2.10.0)
 
 Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Java repository intact alongside the Cargo workspace (`Cargo.toml` + `crates/`).
 
 ## Workspace Crates & Tooling
-- `crates/agrona`: Core library (zero external dependencies; POSIX FFI via `src/sys.rs`, optional `disable-bounds-checks` Cargo feature, crate `README.md`, runnable doc-tests, and `examples/`).
+- `crates/agrona`: Core library (zero external dependencies; Unix POSIX + Windows Win32 FFI via `src/sys.rs`; `std`, `alloc`, `--no-default-features` pure `core`, and `disable-bounds-checks` Cargo features; crate `README.md`, runnable doc-tests, and `examples/`).
 - `crates/agrona-cli` (`agrona-inspect`): Read-only shared-memory and off-heap IPC inspector (`mark-file`, `error-log`, `counters`, `ring-buffer`, `broadcast`, `hexdump`).
 - `crates/agrona-concurrency-tests`: Multi-threaded stress suite porting all 20 JCStress tests (`SnowflakeIdGenerator`, `UnsafeBuffer`, `ManyToOneRingBuffer`, `OneToOneRingBuffer`) plus sustained queue, broadcast, counters, and error-log stress tests.
 - `crates/agrona-benchmarks`: Microbenchmark runner (`--quick`, `--mt-only`, or full) porting all 8 JMH benchmarks, hardware CRC, collection, ring-buffer, and 7 multi-threaded contention benchmarks.
-- `.github/workflows/rust-ci.yml`: Linux + macOS Rust CI, Miri verification, and MSRV (`1.80.0`) checks.
+- `.github/workflows/rust-ci.yml`: Linux, macOS, and Windows Rust CI, `no_std` feature matrix, Miri verification, and MSRV (`1.80.0`) checks.
 
 ## Java-to-Rust Module Mapping
 | Java Package / Class | Rust Module / Type | Notes |
@@ -64,3 +64,6 @@ Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Jav
   - `BroadcastTransmitter` / `BroadcastReceiver` use `Release`/`Acquire` intent-validation fences, torn-header detection, `transmit_buffer`, and `CopyBroadcastReceiver::with_scratch_length`.
   - `DistinctErrorLog` uses `RwLock<LogState>` double-checked locking, collision-checked `message_offsets`, zero-copy `ErrorLogReader::read` + `read_with_consumer`, and `ErrorCharset`.
   - `CountersReader::for_each_metadata` passes zero-copy key views directly into `meta_data_buffer`; `CountersManager` / `ConcurrentCountersManager` add `allocate_with_key_buffer`, `new_counter*`, and unwind-safe rollback; `AtomicCounter`, `UnsafeBufferPosition`, and `UnsafeBufferStatusIndicator` verify alignment/bounds in `new()` and auto-derive `Send`/`Sync` from the backing `AtomicBuffer`.
+- **Windows Native FFI & `no_std` + `alloc` Support**:
+  - `crates/agrona/src/sys.rs`, `io_util.rs`, `mark_file.rs`, `concurrent/affinity.rs`, and `concurrent/shutdown_barrier.rs` now support native Windows Win32 APIs (`CreateFileMappingW`/`MapViewOfFile`, `SetThreadAffinityMask`/`GetProcessAffinityMask`, `SetConsoleCtrlHandler`) without external dependencies.
+  - `Cargo.toml` splits `default = ["std"]` and `std = ["alloc"]`, enabling pure `core` builds (`--no-default-features` for `checksum`, `hints`, `managed_resource`, core `semantic_version`) and `no_std + alloc` builds (`--no-default-features --features alloc` for `buffer`, `collections`, `concurrent::{ringbuffer, broadcast, queues}`, `deadline_timer_wheel`, `ascii_encoding`, `bit_util`, `sbe`, `verify`, `strings`, and `error`), replacing `f64::ceil` with pure `core` `ceil_nonneg_usize`.

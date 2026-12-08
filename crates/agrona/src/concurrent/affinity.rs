@@ -9,7 +9,7 @@ impl ThreadAffinity {
 
     #[inline]
     pub fn is_supported() -> bool {
-        cfg!(target_os = "linux")
+        cfg!(any(target_os = "linux", windows))
     }
 
     pub fn set_affinity(tid: i32, cpus: &[i32]) -> Result<(), ThreadAffinityError> {
@@ -61,7 +61,46 @@ impl ThreadAffinity {
             }
             Ok(())
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let mut proc_mask: usize = 0;
+            let mut sys_mask: usize = 0;
+            let ok = unsafe {
+                crate::sys::windows::GetProcessAffinityMask(
+                    crate::sys::windows::GetCurrentProcess(),
+                    &mut proc_mask,
+                    &mut sys_mask,
+                )
+            };
+            if ok == 0 {
+                return Err(ThreadAffinityError::OsError {
+                    tid,
+                    action: "set",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            let mut mask = 0usize;
+            for (i, &cpu) in cpus.iter().enumerate() {
+                let bit = cpu as u32;
+                if bit >= usize::BITS || (proc_mask & (1usize << bit)) == 0 {
+                    return Err(ThreadAffinityError::InvalidArgument(format!(
+                        "cpu {cpu} (cpus[{i}]) unavailable in process affinity mask {proc_mask:#x}"
+                    )));
+                }
+                mask |= 1usize << bit;
+            }
+            let handle = Self::win_open_thread(tid, "set")?;
+            let prev = unsafe { crate::sys::windows::SetThreadAffinityMask(handle.raw, mask) };
+            if prev == 0 {
+                return Err(ThreadAffinityError::OsError {
+                    tid,
+                    action: "set",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (tid, cpus);
             Err(ThreadAffinityError::Unsupported)
@@ -122,11 +161,77 @@ impl ThreadAffinity {
             }
             Ok(cpus)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let mut proc_mask: usize = 0;
+            let mut sys_mask: usize = 0;
+            let ok = unsafe {
+                crate::sys::windows::GetProcessAffinityMask(
+                    crate::sys::windows::GetCurrentProcess(),
+                    &mut proc_mask,
+                    &mut sys_mask,
+                )
+            };
+            if ok == 0 {
+                return Err(ThreadAffinityError::OsError {
+                    tid,
+                    action: "get",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            let handle = Self::win_open_thread(tid, "get")?;
+            let prev = unsafe {
+                crate::sys::windows::SetThreadAffinityMask(handle.raw, proc_mask)
+            };
+            if prev == 0 {
+                return Err(ThreadAffinityError::OsError {
+                    tid,
+                    action: "get",
+                    source: std::io::Error::last_os_error(),
+                });
+            }
+            unsafe {
+                let _ = crate::sys::windows::SetThreadAffinityMask(handle.raw, prev);
+            }
+            let mut cpus = Vec::new();
+            for cpu in 0..usize::BITS {
+                if (prev & (1usize << cpu)) != 0 {
+                    cpus.push(cpu as i32);
+                }
+            }
+            Ok(cpus)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = tid;
             Err(ThreadAffinityError::Unsupported)
         }
+    }
+
+    #[cfg(windows)]
+    fn win_open_thread(tid: i32, action: &'static str) -> Result<WinThreadHandle, ThreadAffinityError> {
+        if tid == Self::CURRENT_THREAD {
+            return Ok(WinThreadHandle {
+                raw: unsafe { crate::sys::windows::GetCurrentThread() },
+                owned: false,
+            });
+        }
+        let raw = unsafe {
+            crate::sys::windows::OpenThread(
+                crate::sys::windows::THREAD_SET_INFORMATION
+                    | crate::sys::windows::THREAD_QUERY_INFORMATION,
+                0,
+                tid as u32,
+            )
+        };
+        if raw.is_null() {
+            return Err(ThreadAffinityError::OsError {
+                tid,
+                action,
+                source: std::io::Error::last_os_error(),
+            });
+        }
+        Ok(WinThreadHandle { raw, owned: true })
     }
 
     #[inline]
@@ -162,5 +267,22 @@ impl ThreadAffinity {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+struct WinThreadHandle {
+    raw: crate::sys::windows::Handle,
+    owned: bool,
+}
+
+#[cfg(windows)]
+impl Drop for WinThreadHandle {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe {
+                let _ = crate::sys::windows::CloseHandle(self.raw);
+            }
+        }
     }
 }

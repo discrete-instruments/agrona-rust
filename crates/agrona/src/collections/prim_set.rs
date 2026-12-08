@@ -1,5 +1,6 @@
+use alloc::alloc::{alloc_zeroed, Layout};
+use alloc::{boxed::Box, format, string::ToString};
 use core::fmt;
-use std::alloc::{alloc_zeroed, Layout};
 
 use crate::bit_util::BitUtil;
 use crate::collections::hashing::DEFAULT_LOAD_FACTOR;
@@ -182,7 +183,7 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size_of_array_values.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = ((needed as f64) / (self.load_factor as f64)).ceil() as usize;
+            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
             let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
                 ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
             )
@@ -197,7 +198,7 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = ((self.size_of_array_values as f64) / (self.load_factor as f64)).ceil() as usize;
+        let ideal = crate::collections::ceil_nonneg_usize((self.size_of_array_values as f64) / (self.load_factor as f64));
         let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
             ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
         )

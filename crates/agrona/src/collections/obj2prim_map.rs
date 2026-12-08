@@ -1,8 +1,9 @@
+use alloc::alloc::{alloc_zeroed, Layout};
+use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
 use core::borrow::Borrow;
 use core::fmt;
 use core::hash::Hash;
 use core::mem::MaybeUninit;
-use std::alloc::{alloc_zeroed, Layout};
 
 use crate::bit_util::BitUtil;
 use crate::collections::hashing::{Hashing, DEFAULT_LOAD_FACTOR};
@@ -525,7 +526,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = ((needed as f64) / (self.load_factor as f64)).ceil() as usize;
+            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
             let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
                 ideal.max(Self::MIN_CAPACITY),
             )
@@ -540,7 +541,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = ((self.size as f64) / (self.load_factor as f64)).ceil() as usize;
+        let ideal = crate::collections::ceil_nonneg_usize((self.size as f64) / (self.load_factor as f64));
         let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
             .expect("capacity overflow");
         while ((new_cap as f32 * self.load_factor) as usize) < self.size {

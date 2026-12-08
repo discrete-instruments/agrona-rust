@@ -36,8 +36,10 @@ pub use prim2prim_counter::Prim2PrimCounterMap;
 pub use prim2prim_map::{Prim2PrimHashMap, Prim2PrimIter};
 pub use prim_set::{PrimHashSetIter, PrimitiveHashSet};
 
+use alloc::{format, vec::Vec};
+use core::hash::Hash;
+#[cfg(feature = "std")]
 use std::collections::HashMap;
-use std::hash::Hash;
 
 use crate::bit_util::BitUtil;
 use crate::error::AgronaError;
@@ -195,6 +197,15 @@ pub fn validate_positive_power_of_two(value: usize) -> Result<(), AgronaError> {
     Ok(())
 }
 
+#[inline]
+pub(crate) fn ceil_nonneg_usize(x: f64) -> usize {
+    if x <= 0.0 {
+        return 0;
+    }
+    let t = x as usize;
+    if (t as f64) < x { t + 1 } else { t }
+}
+
 pub struct ArrayUtil;
 
 impl ArrayUtil {
@@ -244,6 +255,7 @@ impl ArrayListUtil {
 pub struct CollectionUtil;
 
 impl CollectionUtil {
+    #[cfg(feature = "std")]
     #[inline]
     pub fn get_or_default<K: Eq + Hash, V, F: FnOnce(&K) -> V>(
         map: &mut HashMap<K, V>,

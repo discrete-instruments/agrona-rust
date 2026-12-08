@@ -14,12 +14,16 @@ pub use expandable_ring::ExpandableRingBuffer;
 pub use print::PrintBufferUtil;
 pub use unsafe_buffer::{UnsafeBuffer, UnsafeBufferMut, UnsafeBufferRef};
 
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::{FromUtf8Error, String};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 use core::sync::atomic::{
     AtomicI16, AtomicI32, AtomicI64, AtomicI8, AtomicU16, AtomicU64, AtomicU8, Ordering as AtomicOrd,
 };
-use std::sync::Arc;
 
 use crate::ascii_encoding::AsciiEncoding;
 use crate::bit_util::{SIZE_OF_INT, SIZE_OF_LONG, SIZE_OF_SHORT};
@@ -485,7 +489,7 @@ pub trait DirectBuffer {
     }
 
     #[inline]
-    fn get_string_utf8(&self, index: usize) -> Result<String, std::string::FromUtf8Error> {
+    fn get_string_utf8(&self, index: usize) -> Result<String, FromUtf8Error> {
         self.get_string_utf8_order(index, ByteOrder::NATIVE)
     }
 
@@ -494,7 +498,7 @@ pub trait DirectBuffer {
         &self,
         index: usize,
         byte_order: ByteOrder,
-    ) -> Result<String, std::string::FromUtf8Error> {
+    ) -> Result<String, FromUtf8Error> {
         let raw_len = self.get_i32_order(index, byte_order);
         if raw_len == 0 {
             return Ok(String::new());
@@ -509,7 +513,7 @@ pub trait DirectBuffer {
         &self,
         index: usize,
         length: usize,
-    ) -> Result<String, std::string::FromUtf8Error> {
+    ) -> Result<String, FromUtf8Error> {
         self.get_string_without_length_utf8(index + STR_HEADER_LEN, length)
     }
 
@@ -518,7 +522,7 @@ pub trait DirectBuffer {
         &self,
         index: usize,
         length: usize,
-    ) -> Result<String, std::string::FromUtf8Error> {
+    ) -> Result<String, FromUtf8Error> {
         if length == 0 {
             maybe_check_bounds(index, 0, self.capacity());
             return Ok(String::new());
