@@ -1,0 +1,421 @@
+use core::sync::atomic::{fence, AtomicI64, Ordering};
+
+use crate::bit_util::{BitUtil, CACHE_LINE_LENGTH, SIZE_OF_INT, SIZE_OF_LONG};
+use crate::buffer::{AlignedBuffer, AtomicBuffer, MutableDirectBuffer, UnsafeBuffer};
+use crate::concurrent::MessageHandler;
+use crate::error::AgronaError;
+
+/// Contiguous trailer layout for broadcast buffers matching
+/// `org.agrona.concurrent.broadcast.BroadcastBufferDescriptor`.
+pub struct BroadcastBufferDescriptor;
+
+impl BroadcastBufferDescriptor {
+    pub const TAIL_INTENT_COUNTER_OFFSET: usize = 0;
+    pub const TAIL_COUNTER_OFFSET: usize = Self::TAIL_INTENT_COUNTER_OFFSET + SIZE_OF_LONG; // 8
+    pub const LATEST_COUNTER_OFFSET: usize = Self::TAIL_COUNTER_OFFSET + SIZE_OF_LONG; // 16
+    pub const TRAILER_LENGTH: usize = CACHE_LINE_LENGTH * 2; // 128
+
+    pub fn check_capacity(data_capacity: usize) -> Result<(), AgronaError> {
+        if !BitUtil::is_power_of_two_usize(data_capacity) {
+            return Err(AgronaError::InvalidState(format!(
+                "capacity must be a positive power of 2: data_capacity={data_capacity}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Record layout descriptor matching `org.agrona.concurrent.broadcast.RecordDescriptor`.
+pub struct RecordDescriptor;
+
+impl RecordDescriptor {
+    pub const PADDING_MSG_TYPE_ID: i32 = -1;
+    pub const LENGTH_OFFSET: usize = 0;
+    pub const TYPE_OFFSET: usize = Self::LENGTH_OFFSET + SIZE_OF_INT; // 4
+    pub const HEADER_LENGTH: usize = Self::TYPE_OFFSET + SIZE_OF_INT; // 8
+    pub const RECORD_ALIGNMENT: usize = Self::HEADER_LENGTH; // 8
+
+    #[inline]
+    pub const fn calculate_max_message_length(capacity: usize) -> usize {
+        capacity / 8
+    }
+
+    #[inline]
+    pub fn check_type_id(msg_type_id: i32) -> Result<(), AgronaError> {
+        if msg_type_id < 1 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "type id must be greater than zero: msg_type_id={msg_type_id}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Single-producer broadcast transmitter over an off-heap ring buffer, byte-for-byte compatible
+/// with `org.agrona.concurrent.broadcast.BroadcastTransmitter`.
+pub struct BroadcastTransmitter<B: AtomicBuffer = UnsafeBuffer> {
+    buffer: B,
+    capacity: usize,
+    max_msg_length: usize,
+    tail_intent_counter_index: usize,
+    tail_counter_index: usize,
+    latest_counter_index: usize,
+}
+
+impl<B: AtomicBuffer> BroadcastTransmitter<B> {
+    pub fn new(buffer: B) -> Result<Self, AgronaError> {
+        buffer.verify_alignment()?;
+        if buffer.capacity() < BroadcastBufferDescriptor::TRAILER_LENGTH + 8 {
+            return Err(AgronaError::InvalidState(format!(
+                "buffer capacity={} too small for broadcast trailer",
+                buffer.capacity()
+            )));
+        }
+        let capacity = buffer.capacity() - BroadcastBufferDescriptor::TRAILER_LENGTH;
+        BroadcastBufferDescriptor::check_capacity(capacity)?;
+
+        Ok(Self {
+            buffer,
+            capacity,
+            max_msg_length: RecordDescriptor::calculate_max_message_length(capacity),
+            tail_intent_counter_index: capacity
+                + BroadcastBufferDescriptor::TAIL_INTENT_COUNTER_OFFSET,
+            tail_counter_index: capacity + BroadcastBufferDescriptor::TAIL_COUNTER_OFFSET,
+            latest_counter_index: capacity + BroadcastBufferDescriptor::LATEST_COUNTER_OFFSET,
+        })
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn max_msg_length(&self) -> usize {
+        self.max_msg_length
+    }
+
+    #[inline]
+    pub fn buffer(&self) -> &B {
+        &self.buffer
+    }
+
+    pub fn transmit(&mut self, msg_type_id: i32, src: &[u8]) -> Result<(), AgronaError> {
+        RecordDescriptor::check_type_id(msg_type_id)?;
+        let length = src.len();
+        if length > self.max_msg_length {
+            return Err(AgronaError::InvalidArgument(format!(
+                "encoded message exceeds maxMsgLength={}: length={length}",
+                self.max_msg_length
+            )));
+        }
+
+        let mut current_tail = self.buffer.get_i64_opaque(self.tail_counter_index);
+        let mut record_offset = (current_tail as usize) & (self.capacity - 1);
+        let record_length = RecordDescriptor::HEADER_LENGTH + length;
+        let record_length_aligned =
+            BitUtil::align_usize(record_length, RecordDescriptor::RECORD_ALIGNMENT);
+        let new_tail = current_tail + record_length_aligned as i64;
+        let to_end_of_buffer = self.capacity - record_offset;
+
+        if to_end_of_buffer < record_length_aligned {
+            self.signal_tail_intent(new_tail + to_end_of_buffer as i64);
+            self.insert_padding_record(record_offset, to_end_of_buffer);
+            current_tail += to_end_of_buffer as i64;
+            record_offset = 0;
+        } else {
+            self.signal_tail_intent(new_tail);
+        }
+
+        self.buffer
+            .put_i32_opaque(record_offset + RecordDescriptor::LENGTH_OFFSET, record_length as i32);
+        self.buffer
+            .put_i32_opaque(record_offset + RecordDescriptor::TYPE_OFFSET, msg_type_id);
+        self.buffer
+            .put_bytes_relaxed(record_offset + RecordDescriptor::HEADER_LENGTH, src);
+
+        self.buffer
+            .put_i64_release(self.latest_counter_index, current_tail);
+        self.buffer.put_i64_release(
+            self.tail_counter_index,
+            current_tail + record_length_aligned as i64,
+        );
+
+        Ok(())
+    }
+
+    #[inline]
+    fn signal_tail_intent(&self, new_tail: i64) {
+        self.buffer
+            .put_i64_release(self.tail_intent_counter_index, new_tail);
+        // Full fence ensures subsequent relaxed stores cannot reorder before `tail_intent`.
+        fence(Ordering::SeqCst);
+    }
+
+    #[inline]
+    fn insert_padding_record(&self, record_offset: usize, length: usize) {
+        self.buffer
+            .put_i32_opaque(record_offset + RecordDescriptor::LENGTH_OFFSET, length as i32);
+        self.buffer.put_i32_opaque(
+            record_offset + RecordDescriptor::TYPE_OFFSET,
+            RecordDescriptor::PADDING_MSG_TYPE_ID,
+        );
+    }
+}
+
+/// Optimistic lock-free broadcast receiver matching
+/// `org.agrona.concurrent.broadcast.BroadcastReceiver`.
+pub struct BroadcastReceiver<B: AtomicBuffer = UnsafeBuffer> {
+    buffer: B,
+    capacity: usize,
+    mask: usize,
+    tail_intent_counter_index: usize,
+    tail_counter_index: usize,
+    latest_counter_index: usize,
+    record_offset: usize,
+    cursor: i64,
+    next_record: i64,
+    lapped_count: AtomicI64,
+}
+
+impl<B: AtomicBuffer> BroadcastReceiver<B> {
+    pub fn new(buffer: B) -> Result<Self, AgronaError> {
+        buffer.verify_alignment()?;
+        if buffer.capacity() < BroadcastBufferDescriptor::TRAILER_LENGTH + 8 {
+            return Err(AgronaError::InvalidState(format!(
+                "buffer capacity={} too small for broadcast trailer",
+                buffer.capacity()
+            )));
+        }
+        let capacity = buffer.capacity() - BroadcastBufferDescriptor::TRAILER_LENGTH;
+        BroadcastBufferDescriptor::check_capacity(capacity)?;
+
+        let mask = capacity - 1;
+        let tail_intent_counter_index =
+            capacity + BroadcastBufferDescriptor::TAIL_INTENT_COUNTER_OFFSET;
+        let tail_counter_index = capacity + BroadcastBufferDescriptor::TAIL_COUNTER_OFFSET;
+        let latest_counter_index = capacity + BroadcastBufferDescriptor::LATEST_COUNTER_OFFSET;
+
+        let cursor = buffer.get_i64_volatile(latest_counter_index);
+        let record_offset = (cursor as usize) & mask;
+
+        Ok(Self {
+            buffer,
+            capacity,
+            mask,
+            tail_intent_counter_index,
+            tail_counter_index,
+            latest_counter_index,
+            record_offset,
+            cursor,
+            next_record: cursor,
+            lapped_count: AtomicI64::new(0),
+        })
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    #[inline]
+    pub fn buffer(&self) -> &B {
+        &self.buffer
+    }
+
+    #[inline]
+    pub fn lapped_count(&self) -> i64 {
+        self.lapped_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn type_id(&self) -> i32 {
+        self.buffer
+            .get_i32_opaque(self.record_offset + RecordDescriptor::TYPE_OFFSET)
+    }
+
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.record_offset + RecordDescriptor::HEADER_LENGTH
+    }
+
+    #[inline]
+    pub fn length(&self) -> i32 {
+        self.buffer
+            .get_i32_opaque(self.record_offset + RecordDescriptor::LENGTH_OFFSET)
+            .wrapping_sub(RecordDescriptor::HEADER_LENGTH as i32)
+    }
+
+    #[inline]
+    fn validate_cursor(&self, cursor: i64) -> bool {
+        fence(Ordering::Acquire);
+        (cursor + self.capacity as i64)
+            > self.buffer.get_i64_volatile(self.tail_intent_counter_index)
+    }
+
+    #[inline]
+    pub fn validate(&self) -> bool {
+        self.validate_cursor(self.cursor)
+    }
+
+    pub fn receive_next(&mut self) -> bool {
+        let mut is_available = false;
+        let tail = self.buffer.get_i64_volatile(self.tail_counter_index);
+        let mut cursor = self.next_record;
+
+        if tail > cursor {
+            let mut record_offset = (cursor as usize) & self.mask;
+            if !self.validate_cursor(cursor) {
+                let prev = self.lapped_count.load(Ordering::Relaxed);
+                self.lapped_count.store(prev + 1, Ordering::Relaxed);
+                cursor = self.buffer.get_i64_volatile(self.latest_counter_index);
+                record_offset = (cursor as usize) & self.mask;
+            }
+
+            self.cursor = cursor;
+            let rec_len = self
+                .buffer
+                .get_i32_opaque(record_offset + RecordDescriptor::LENGTH_OFFSET)
+                .max(0) as usize;
+            self.next_record =
+                cursor + BitUtil::align_usize(rec_len, RecordDescriptor::RECORD_ALIGNMENT) as i64;
+
+            if RecordDescriptor::PADDING_MSG_TYPE_ID
+                == self
+                    .buffer
+                    .get_i32_opaque(record_offset + RecordDescriptor::TYPE_OFFSET)
+            {
+                record_offset = 0;
+                self.cursor = self.next_record;
+                let zero_len = self
+                    .buffer
+                    .get_i32_opaque(RecordDescriptor::LENGTH_OFFSET)
+                    .max(0) as usize;
+                self.next_record +=
+                    BitUtil::align_usize(zero_len, RecordDescriptor::RECORD_ALIGNMENT) as i64;
+            }
+
+            self.record_offset = record_offset;
+            is_available = true;
+        }
+
+        is_available
+    }
+}
+
+/// Safe copying wrapper over [`BroadcastReceiver`] matching
+/// `org.agrona.concurrent.broadcast.CopyBroadcastReceiver`.
+pub struct CopyBroadcastReceiver<
+    B: AtomicBuffer = UnsafeBuffer,
+    S: MutableDirectBuffer = AlignedBuffer,
+> {
+    receiver: BroadcastReceiver<B>,
+    scratch_buffer: S,
+}
+
+impl<B: AtomicBuffer> CopyBroadcastReceiver<B, AlignedBuffer> {
+    pub const SCRATCH_BUFFER_LENGTH: usize = 4096;
+
+    pub fn new(receiver: BroadcastReceiver<B>) -> Self {
+        Self {
+            receiver,
+            scratch_buffer: AlignedBuffer::new(Self::SCRATCH_BUFFER_LENGTH),
+        }
+    }
+}
+
+impl<B: AtomicBuffer, S: MutableDirectBuffer> CopyBroadcastReceiver<B, S> {
+    pub fn with_scratch(receiver: BroadcastReceiver<B>, scratch_buffer: S) -> Self {
+        Self {
+            receiver,
+            scratch_buffer,
+        }
+    }
+
+    #[inline]
+    pub fn receiver(&self) -> &BroadcastReceiver<B> {
+        &self.receiver
+    }
+
+    #[inline]
+    pub fn receiver_mut(&mut self) -> &mut BroadcastReceiver<B> {
+        &mut self.receiver
+    }
+
+    #[inline]
+    pub fn receive_fn<F>(&mut self, mut f: F) -> Result<usize, AgronaError>
+    where
+        F: FnMut(i32, &UnsafeBuffer, usize, usize),
+    {
+        self.receive(&mut f)
+    }
+
+    /// Receives at most one message into `scratch_buffer`, re-validating before invoking `handler`.
+    pub fn receive<H: MessageHandler>(&mut self, handler: &mut H) -> Result<usize, AgronaError> {
+        let last_seen_lapped = self.receiver.lapped_count();
+        if !self.receiver.receive_next() {
+            return Ok(0);
+        }
+
+        if last_seen_lapped != self.receiver.lapped_count() {
+            return Err(AgronaError::InvalidState(
+                "unable to keep up with broadcast".to_string(),
+            ));
+        }
+
+        let raw_len = self.receiver.length();
+        let cap = self.receiver.capacity();
+        let max_msg_len = RecordDescriptor::calculate_max_message_length(cap);
+        if raw_len < 0 || (raw_len as usize) > max_msg_len {
+            if !self.receiver.validate() {
+                return Err(AgronaError::InvalidState(
+                    "unable to keep up with broadcast".to_string(),
+                ));
+            }
+            return Err(AgronaError::InvalidState(format!(
+                "corrupt broadcast record length: {raw_len}"
+            )));
+        }
+        let length = raw_len as usize;
+        let rec_offset = self.receiver.offset();
+        if rec_offset.checked_add(length).map_or(true, |end| end > cap) {
+            if !self.receiver.validate() {
+                return Err(AgronaError::InvalidState(
+                    "unable to keep up with broadcast".to_string(),
+                ));
+            }
+            return Err(AgronaError::InvalidState(format!(
+                "corrupt broadcast record range: offset={rec_offset}, length={length}, capacity={cap}"
+            )));
+        }
+
+        if length > self.scratch_buffer.capacity() && !self.scratch_buffer.is_expandable() {
+            return Err(AgronaError::InvalidState(format!(
+                "buffer required size of {length} but only has {}",
+                self.scratch_buffer.capacity()
+            )));
+        }
+
+        let msg_type_id = self.receiver.type_id();
+        self.scratch_buffer.ensure_capacity(0, length);
+        let dst = &mut self.scratch_buffer.as_mut_slice()[..length];
+        self.receiver
+            .buffer()
+            .get_bytes_relaxed(rec_offset, dst);
+
+        if !self.receiver.validate() {
+            return Err(AgronaError::InvalidState(
+                "unable to keep up with broadcast".to_string(),
+            ));
+        }
+
+        let scratch_view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.scratch_buffer.as_mut_ptr(),
+                self.scratch_buffer.capacity(),
+            )
+        };
+        handler.on_message(msg_type_id, &scratch_view, 0, length);
+        Ok(1)
+    }
+}

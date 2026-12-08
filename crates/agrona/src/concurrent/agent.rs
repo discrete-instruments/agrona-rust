@@ -1,0 +1,661 @@
+use core::fmt;
+use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::time::Duration;
+use std::error::Error;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+use crate::concurrent::affinity::ThreadAffinity;
+use crate::concurrent::idle_strategy::IdleStrategy;
+use crate::concurrent::status::AtomicCounter;
+use crate::error::{AgronaError, ErrorHandler};
+
+/// Error returned by [`Agent`] lifecycle callbacks.
+#[derive(Debug)]
+pub enum AgentError {
+    Termination { expected: bool, message: String },
+    Other(Box<dyn Error + Send + Sync>),
+}
+
+impl AgentError {
+    #[inline]
+    pub fn termination(expected: bool, message: impl Into<String>) -> Self {
+        Self::Termination {
+            expected,
+            message: message.into(),
+        }
+    }
+
+    #[inline]
+    pub fn other(err: impl Error + Send + Sync + 'static) -> Self {
+        Self::Other(Box::new(err))
+    }
+}
+
+impl fmt::Display for AgentError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Termination { expected, message } => {
+                write!(f, "AgentTermination(expected={expected}): {message}")
+            }
+            Self::Other(err) => err.fmt(f),
+        }
+    }
+}
+
+impl Error for AgentError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Other(err) => Some(&**err),
+            _ => None,
+        }
+    }
+}
+
+/// Concurrent duty-cycle agent interface matching `org.agrona.concurrent.Agent`.
+pub trait Agent {
+    fn on_start(&mut self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn do_work(&mut self) -> Result<i32, AgentError>;
+
+    fn on_close(&mut self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn role_name(&self) -> &str;
+}
+
+/// Non-thread-safe single-thread executor for an [`Agent`] matching
+/// `org.agrona.concurrent.AgentInvoker`.
+pub struct AgentInvoker<A: Agent> {
+    agent: A,
+    error_handler: Arc<dyn ErrorHandler>,
+    error_counter: Option<Arc<AtomicCounter>>,
+    is_started: bool,
+    is_running: bool,
+    is_closed: bool,
+}
+
+impl<A: Agent> AgentInvoker<A> {
+    pub fn new(
+        error_handler: Arc<dyn ErrorHandler>,
+        error_counter: Option<Arc<AtomicCounter>>,
+        agent: A,
+    ) -> Self {
+        Self {
+            agent,
+            error_handler,
+            error_counter,
+            is_started: false,
+            is_running: false,
+            is_closed: false,
+        }
+    }
+
+    #[inline]
+    pub fn agent(&self) -> &A {
+        &self.agent
+    }
+
+    #[inline]
+    pub fn agent_mut(&mut self) -> &mut A {
+        &mut self.agent
+    }
+
+    #[inline]
+    pub fn is_started(&self) -> bool {
+        self.is_started
+    }
+
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        self.is_running
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.is_closed
+    }
+
+    pub fn start(&mut self) {
+        if !self.is_started {
+            self.is_started = true;
+            match self.agent.on_start() {
+                Ok(()) => {
+                    self.is_running = true;
+                }
+                Err(err) => {
+                    self.error_handler.on_error(&err);
+                    self.close();
+                }
+            }
+        }
+    }
+
+    pub fn invoke(&mut self) -> i32 {
+        if !self.is_running {
+            return 0;
+        }
+        match self.agent.do_work() {
+            Ok(work_count) => work_count,
+            Err(AgentError::Termination { expected, message }) => {
+                self.is_running = false;
+                if !expected {
+                    let err = AgentError::termination(false, message);
+                    self.handle_error(&err);
+                }
+                self.close();
+                0
+            }
+            Err(err) => {
+                self.handle_error(&err);
+                0
+            }
+        }
+    }
+
+    pub fn close(&mut self) {
+        if !self.is_closed {
+            self.is_running = false;
+            self.is_closed = true;
+            if let Err(err) = self.agent.on_close() {
+                self.error_handler.on_error(&err);
+            }
+        }
+    }
+
+    fn handle_error(&self, err: &dyn Error) {
+        if self.is_running {
+            if let Some(ref counter) = self.error_counter {
+                if !counter.is_closed() {
+                    counter.increment();
+                }
+            }
+        }
+        self.error_handler.on_error(err);
+    }
+}
+
+impl<A: Agent> Drop for AgentInvoker<A> {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct RunnerShared {
+    is_running: AtomicBool,
+    is_closed: AtomicBool,
+    done_lock: Mutex<bool>,
+    done_cv: Condvar,
+}
+
+/// Thread-backed runner for an [`Agent`] matching `org.agrona.concurrent.AgentRunner`
+/// (including commit #413 `is_closed` set after `on_close()`).
+pub struct AgentRunner {
+    role_name: String,
+    shared: Arc<RunnerShared>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AgentRunner {
+    pub const RETRY_CLOSE_TIMEOUT_MS: u64 = 5_000;
+
+    /// Spawns a dedicated OS thread named `agent.role_name()` running the agent duty cycle.
+    pub fn start_on_thread<A, I>(
+        agent: A,
+        idle_strategy: I,
+        error_handler: Arc<dyn ErrorHandler>,
+        error_counter: Option<Arc<AtomicCounter>>,
+    ) -> Result<Self, AgronaError>
+    where
+        A: Agent + Send + 'static,
+        I: IdleStrategy + Send + 'static,
+    {
+        Self::start_with_affinity(
+            agent,
+            idle_strategy,
+            error_handler,
+            error_counter,
+            ThreadAffinity::NO_AFFINITY,
+        )
+    }
+
+    pub fn start_with_affinity<A, I>(
+        mut agent: A,
+        mut idle_strategy: I,
+        error_handler: Arc<dyn ErrorHandler>,
+        error_counter: Option<Arc<AtomicCounter>>,
+        thread_affinity: i32,
+    ) -> Result<Self, AgronaError>
+    where
+        A: Agent + Send + 'static,
+        I: IdleStrategy + Send + 'static,
+    {
+        let role_name = agent.role_name().to_string();
+        let shared = Arc::new(RunnerShared {
+            is_running: AtomicBool::new(true),
+            is_closed: AtomicBool::new(false),
+            done_lock: Mutex::new(false),
+            done_cv: Condvar::new(),
+        });
+        let shared_thread = Arc::clone(&shared);
+
+        let handle = thread::Builder::new()
+            .name(role_name.clone())
+            .spawn(move || {
+                struct CloseNotify<'a>(&'a RunnerShared);
+                impl Drop for CloseNotify<'_> {
+                    fn drop(&mut self) {
+                        self.0.is_closed.store(true, Ordering::Release);
+                        let mut done = self.0.done_lock.lock().expect("poisoned done_lock");
+                        *done = true;
+                        self.0.done_cv.notify_all();
+                    }
+                }
+
+                let _notify = CloseNotify(&shared_thread);
+                let mut started_ok = true;
+
+                if let Err(err) = agent.on_start() {
+                    started_ok = false;
+                    shared_thread.is_running.store(false, Ordering::Release);
+                    error_handler.on_error(&err);
+                } else if thread_affinity != ThreadAffinity::NO_AFFINITY {
+                    if let Err(err) =
+                        ThreadAffinity::set_affinity(ThreadAffinity::CURRENT_THREAD, &[thread_affinity])
+                    {
+                        error_handler.on_error(&err);
+                    }
+                }
+
+                if started_ok {
+                    while shared_thread.is_running.load(Ordering::Acquire) {
+                        match agent.do_work() {
+                            Ok(work_count) => idle_strategy.idle(work_count),
+                            Err(AgentError::Termination { expected, message }) => {
+                                shared_thread.is_running.store(false, Ordering::Release);
+                                if !expected {
+                                    let err = AgentError::termination(false, message);
+                                    error_handler.on_error(&err);
+                                }
+                            }
+                            Err(err) => {
+                                if shared_thread.is_running.load(Ordering::Acquire) {
+                                    if let Some(ref counter) = error_counter {
+                                        if !counter.is_closed() {
+                                            counter.increment();
+                                        }
+                                    }
+                                }
+                                error_handler.on_error(&err);
+                            }
+                        }
+                    }
+                }
+
+                // Commit #413: `is_closed` is set in `CloseNotify::drop` AFTER `on_close()`.
+                if let Err(err) = agent.on_close() {
+                    error_handler.on_error(&err);
+                }
+            })?;
+
+        Ok(Self {
+            role_name,
+            shared,
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    #[inline]
+    pub fn role_name(&self) -> &str {
+        &self.role_name
+    }
+
+    #[inline]
+    pub fn is_running(&self) -> bool {
+        self.shared.is_running.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.shared.is_closed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn signal_stop(&self) {
+        self.shared.is_running.store(false, Ordering::Release);
+    }
+
+    pub fn close(&self) {
+        self.close_with_timeout(Duration::from_millis(Self::RETRY_CLOSE_TIMEOUT_MS), || {
+            eprintln!(
+                "{} failed to close due to timeout, retrying...",
+                self.role_name
+            );
+        });
+    }
+
+    pub fn close_with_timeout<F: FnMut()>(&self, retry_timeout: Duration, mut on_retry: F) {
+        if self.shared.is_closed.load(Ordering::Acquire) {
+            if let Some(h) = self.handle.lock().expect("poisoned handle").take() {
+                let _ = h.join();
+            }
+            return;
+        }
+        self.shared.is_running.store(false, Ordering::Release);
+        {
+            let mut guard = self.shared.done_lock.lock().expect("poisoned done_lock");
+            while !*guard {
+                if retry_timeout.is_zero() {
+                    guard = self.shared.done_cv.wait(guard).expect("poisoned done_cv");
+                } else {
+                    let (g, res) = self
+                        .shared
+                        .done_cv
+                        .wait_timeout_while(guard, retry_timeout, |done| !*done)
+                        .expect("poisoned done_cv");
+                    guard = g;
+                    if res.timed_out() && !*guard {
+                        on_retry();
+                    }
+                }
+            }
+        }
+        if let Some(h) = self.handle.lock().expect("poisoned handle").take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for AgentRunner {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Composite agent multiplexing multiple sub-agents on one duty cycle, matching
+/// `org.agrona.concurrent.CompositeAgent`.
+pub struct CompositeAgent {
+    agents: Vec<Box<dyn Agent + Send>>,
+    role_name: String,
+    agent_index: usize,
+}
+
+impl CompositeAgent {
+    pub fn new(agents: Vec<Box<dyn Agent + Send>>) -> Result<Self, AgronaError> {
+        if agents.is_empty() {
+            return Err(AgronaError::InvalidArgument(
+                "requires at least one sub-agent".to_string(),
+            ));
+        }
+        let mut role_name = String::from("[");
+        for (i, a) in agents.iter().enumerate() {
+            if i > 0 {
+                role_name.push(',');
+            }
+            role_name.push_str(a.role_name());
+        }
+        role_name.push(']');
+        Ok(Self {
+            agents,
+            role_name,
+            agent_index: 0,
+        })
+    }
+}
+
+impl Agent for CompositeAgent {
+    fn on_start(&mut self) -> Result<(), AgentError> {
+        let mut errors = Vec::new();
+        for a in &mut self.agents {
+            if let Err(e) = a.on_start() {
+                errors.push(e.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AgentError::termination(
+                false,
+                format!("CompositeAgent: underlying agent error on start: {}", errors.join("; ")),
+            ))
+        }
+    }
+
+    fn do_work(&mut self) -> Result<i32, AgentError> {
+        let mut work_count = 0i32;
+        while self.agent_index < self.agents.len() {
+            let idx = self.agent_index;
+            self.agent_index += 1;
+            work_count = work_count.wrapping_add(self.agents[idx].do_work()?);
+        }
+        self.agent_index = 0;
+        Ok(work_count)
+    }
+
+    fn on_close(&mut self) -> Result<(), AgentError> {
+        let mut errors = Vec::new();
+        for a in &mut self.agents {
+            if let Err(e) = a.on_close() {
+                errors.push(e.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AgentError::termination(
+                false,
+                format!("CompositeAgent: underlying agent error on close: {}", errors.join("; ")),
+            ))
+        }
+    }
+
+    fn role_name(&self) -> &str {
+        &self.role_name
+    }
+}
+
+/// Lifecycle status of a [`DynamicCompositeAgent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DynamicAgentStatus {
+    Init,
+    Active,
+    Closed,
+}
+
+/// Opaque handle returned when dynamically adding a sub-agent to [`DynamicCompositeAgent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AgentId(u64);
+
+struct TaggedAgent {
+    id: u64,
+    agent: Box<dyn Agent + Send>,
+}
+
+/// Composite agent supporting thread-safe dynamic add/remove of sub-agents via single-slot
+/// atomic handoff, matching `org.agrona.concurrent.DynamicCompositeAgent`.
+pub struct DynamicCompositeAgent {
+    role_name: String,
+    status_atomic: core::sync::atomic::AtomicU8,
+    next_id: AtomicU64,
+    pending_add: AtomicPtr<TaggedAgent>,
+    pending_remove: AtomicU64,
+    agents: Vec<TaggedAgent>,
+    agent_index: usize,
+}
+
+impl DynamicCompositeAgent {
+    pub fn new(role_name: impl Into<String>, agents: Vec<Box<dyn Agent + Send>>) -> Self {
+        let mut tagged = Vec::with_capacity(agents.len());
+        let mut next_id = 1u64;
+        for agent in agents {
+            tagged.push(TaggedAgent { id: next_id, agent });
+            next_id += 1;
+        }
+        Self {
+            role_name: role_name.into(),
+            status_atomic: core::sync::atomic::AtomicU8::new(0),
+            next_id: AtomicU64::new(next_id),
+            pending_add: AtomicPtr::new(ptr::null_mut()),
+            pending_remove: AtomicU64::new(0),
+            agents: tagged,
+            agent_index: 0,
+        }
+    }
+
+    #[inline]
+    pub fn status(&self) -> DynamicAgentStatus {
+        match self.status_atomic.load(Ordering::Acquire) {
+            0 => DynamicAgentStatus::Init,
+            1 => DynamicAgentStatus::Active,
+            _ => DynamicAgentStatus::Closed,
+        }
+    }
+
+    /// Attempts to schedule `agent` to be added on the next [`Agent::do_work`] cycle.
+    pub fn try_add(&self, agent: Box<dyn Agent + Send>) -> Result<Option<AgentId>, AgronaError> {
+        if self.status() != DynamicAgentStatus::Active {
+            return Err(AgronaError::InvalidState(
+                "add called when not active".to_string(),
+            ));
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let raw = Box::into_raw(Box::new(TaggedAgent { id, agent }));
+        if self
+            .pending_add
+            .compare_exchange(ptr::null_mut(), raw, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            Ok(Some(AgentId(id)))
+        } else {
+            // SAFETY: CAS failed so `raw` was never published.
+            unsafe { drop(Box::from_raw(raw)) };
+            Ok(None)
+        }
+    }
+
+    pub fn has_add_agent_completed(&self) -> Result<bool, AgronaError> {
+        if self.status() != DynamicAgentStatus::Active {
+            return Err(AgronaError::InvalidState(
+                "agent is not active".to_string(),
+            ));
+        }
+        Ok(self.pending_add.load(Ordering::Acquire).is_null())
+    }
+
+    /// Attempts to schedule removal of the sub-agent identified by `id`.
+    pub fn try_remove(&self, id: AgentId) -> Result<bool, AgronaError> {
+        if self.status() != DynamicAgentStatus::Active {
+            return Err(AgronaError::InvalidState(
+                "remove called when not active".to_string(),
+            ));
+        }
+        Ok(self
+            .pending_remove
+            .compare_exchange(0, id.0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok())
+    }
+
+    pub fn has_remove_agent_completed(&self) -> Result<bool, AgronaError> {
+        if self.status() != DynamicAgentStatus::Active {
+            return Err(AgronaError::InvalidState(
+                "agent is not active".to_string(),
+            ));
+        }
+        Ok(self.pending_remove.load(Ordering::Acquire) == 0)
+    }
+
+    fn process_pending_add(&mut self) -> Result<(), AgentError> {
+        let raw = self.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !raw.is_null() {
+            let mut tagged = unsafe { *Box::from_raw(raw) };
+            if let Err(err) = tagged.agent.on_start() {
+                let _ = tagged.agent.on_close();
+                return Err(err);
+            }
+            self.agents.push(tagged);
+        }
+        Ok(())
+    }
+
+    fn process_pending_remove(&mut self) -> Result<(), AgentError> {
+        let id = self.pending_remove.swap(0, Ordering::AcqRel);
+        if id != 0 {
+            if let Some(pos) = self.agents.iter().position(|a| a.id == id) {
+                let mut tagged = self.agents.remove(pos);
+                if self.agent_index > pos {
+                    self.agent_index -= 1;
+                }
+                tagged.agent.on_close()?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Agent for DynamicCompositeAgent {
+    fn on_start(&mut self) -> Result<(), AgentError> {
+        for tagged in &mut self.agents {
+            tagged.agent.on_start()?;
+        }
+        self.status_atomic.store(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn do_work(&mut self) -> Result<i32, AgentError> {
+        self.process_pending_add()?;
+        self.process_pending_remove()?;
+
+        let mut work_count = 0i32;
+        while self.agent_index < self.agents.len() {
+            let idx = self.agent_index;
+            self.agent_index += 1;
+            work_count = work_count.wrapping_add(self.agents[idx].agent.do_work()?);
+        }
+        self.agent_index = 0;
+        Ok(work_count)
+    }
+
+    fn on_close(&mut self) -> Result<(), AgentError> {
+        self.status_atomic.store(2, Ordering::Release);
+
+        let raw = self.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !raw.is_null() {
+            unsafe { drop(Box::from_raw(raw)) };
+        }
+
+        let mut errors = Vec::new();
+        for mut tagged in self.agents.drain(..) {
+            if let Err(e) = tagged.agent.on_close() {
+                errors.push(e.to_string());
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(AgentError::termination(
+                false,
+                format!(
+                    "DynamicCompositeAgent: underlying agent error on close: {}",
+                    errors.join("; ")
+                ),
+            ))
+        }
+    }
+
+    fn role_name(&self) -> &str {
+        &self.role_name
+    }
+}
+
+impl Drop for DynamicCompositeAgent {
+    fn drop(&mut self) {
+        let raw = self.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !raw.is_null() {
+            unsafe { drop(Box::from_raw(raw)) };
+        }
+    }
+}

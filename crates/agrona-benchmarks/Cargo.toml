@@ -1,0 +1,10 @@
+[package]
+name = "agrona-benchmarks"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Microbenchmarks for agrona-rust"
+
+[dependencies]
+agrona = { path = "../agrona" }
