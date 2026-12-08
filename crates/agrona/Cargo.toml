@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "High-performance primitives, buffers, collections, and off-heap IPC structures ported from Real Logic Agrona"
+readme = "README.md"
+keywords = ["agrona", "ringbuffer", "ipc", "lock-free", "off-heap"]
+categories = ["concurrency", "data-structures", "memory-management"]
 
 [features]
 default = []

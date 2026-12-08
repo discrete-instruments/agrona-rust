@@ -12,6 +12,15 @@ use crate::error::AgronaError;
 ///
 /// Unlike Java's `BufferUtil.allocateDirectAligned`, this allocates exact `capacity` bytes at
 /// `alignment` without wasting an extra `alignment` bytes of padding.
+///
+/// # Example
+/// ```
+/// use agrona::buffer::{AlignedBuffer, DirectBuffer, MutableDirectBuffer};
+///
+/// let mut buf = AlignedBuffer::new(64);
+/// buf.put_i64(0, 0x0102_0304_0506_0708);
+/// assert_eq!(buf.get_i64(0), 0x0102_0304_0506_0708);
+/// ```
 #[derive(Debug)]
 pub struct AlignedBuffer {
     ptr: NonNull<u8>,

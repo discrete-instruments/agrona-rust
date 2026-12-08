@@ -187,6 +187,23 @@ pub const INSUFFICIENT_CAPACITY: isize = -2;
 
 /// Single-producer single-consumer off-heap ring buffer, byte-for-byte wire-compatible with
 /// `org.agrona.concurrent.ringbuffer.OneToOneRingBuffer`.
+///
+/// # Example
+/// ```
+/// use agrona::buffer::{AlignedBuffer, DirectBuffer};
+/// use agrona::concurrent::ringbuffer::{OneToOneRingBuffer, RingBuffer, RingBufferDescriptor};
+///
+/// let rb = OneToOneRingBuffer::new(AlignedBuffer::new(
+///     256 + RingBufferDescriptor::TRAILER_LENGTH,
+/// ))
+/// .unwrap();
+/// assert!(rb.write(7, b"ping").unwrap());
+/// let read = rb.read_fn(|ty, buf, off, len| {
+///     assert_eq!(ty, 7);
+///     assert_eq!(&buf.as_slice()[off..off + len], b"ping");
+/// }, 1);
+/// assert_eq!(read, 1);
+/// ```
 pub struct OneToOneRingBuffer<B: AtomicBuffer = UnsafeBuffer> {
     capacity: usize,
     max_msg_length: usize,

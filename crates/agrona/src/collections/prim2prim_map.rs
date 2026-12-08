@@ -8,6 +8,16 @@ use crate::error::AgronaError;
 
 /// Open-addressing, linear-probing primitive-to-primitive hash map with inline `(K, V)` pairs
 /// and backward-shift deletion (no tombstones).
+///
+/// # Example
+/// ```
+/// use agrona::collections::Int2IntHashMap;
+///
+/// let mut map = Int2IntHashMap::new(-1);
+/// assert_eq!(map.put(42, 9001), None);
+/// assert_eq!(map.get(42), Some(9001));
+/// assert_eq!(map.remove(42), Some(9001));
+/// ```
 #[derive(Clone)]
 pub struct Prim2PrimHashMap<K: PrimitiveInt, V: PrimitiveInt> {
     entries: Box<[(K, V)]>,

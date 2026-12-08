@@ -3,11 +3,12 @@ resolver = "2"
 members = [
     "crates/agrona",
     "crates/agrona-benchmarks",
+    "crates/agrona-cli",
     "crates/agrona-concurrency-tests",
 ]
 
 [workspace.package]
-version = "2.8.1"
+version = "2.9.0"
 edition = "2021"
 rust-version = "1.80"
 license = "Apache-2.0"

@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::hint::black_box;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
+use std::time::{Duration, Instant};
 
 use agrona::buffer::{
     AlignedBuffer, AsciiSequenceView, DirectBuffer, ExpandableArrayBuffer,
@@ -23,10 +24,10 @@ use agrona::concurrent::ringbuffer::{
 };
 use agrona::concurrent::status::{AtomicCounter, CountersManager};
 use agrona::concurrent::{
-    EpochClock, EpochNanoClock, NanoClock, OffsetEpochNanoClock, SystemEpochClock,
-    SystemEpochNanoClock, SystemNanoClock,
+    EpochClock, EpochNanoClock, NanoClock, OffsetEpochNanoClock, SnowflakeIdGenerator,
+    SystemEpochClock, SystemEpochNanoClock, SystemNanoClock,
 };
-use agrona::{Crc32, Crc32c, DeadlineTimerWheel, TimeUnit};
+use agrona::{Crc32, Crc32c, DeadlineTimerWheel, ThreadHints, TimeUnit};
 
 fn bench<F: FnMut()>(name: &str, iters: u64, mut f: F) {
     let warmup = (iters / 5).max(1);
@@ -42,11 +43,33 @@ fn bench<F: FnMut()>(name: &str, iters: u64, mut f: F) {
     println!("{name:<48} {ns_per_op:>10.2} ns/op  ({iters} iters)");
 }
 
+fn report_mt(name: &str, total_ops: u64, elapsed: Duration, detail: &str) {
+    let secs = elapsed.as_secs_f64().max(1e-9);
+    let mops = (total_ops as f64 / 1_000_000.0) / secs;
+    let ns_per_op = elapsed.as_nanos() as f64 / total_ops.max(1) as f64;
+    if detail.is_empty() {
+        println!("{name:<48} {ns_per_op:>8.2} ns/op  {mops:>7.2} M ops/s  ({total_ops} ops)");
+    } else {
+        println!(
+            "{name:<48} {ns_per_op:>8.2} ns/op  {mops:>7.2} M ops/s  ({total_ops} ops, {detail})"
+        );
+    }
+}
+
+fn bench_mt<F: FnOnce() -> String>(name: &str, total_ops: u64, f: F) {
+    let start = Instant::now();
+    let detail = f();
+    report_mt(name, total_ops, start.elapsed(), &detail);
+}
+
 fn main() {
     let quick = std::env::args().any(|a| a == "--quick");
+    let mt_only = std::env::args().any(|a| a == "--mt-only");
     let scale = if quick { 1u64 } else { 10u64 };
 
-    println!("=== Agrona Rust Microbenchmarks (quick={quick}) ===");
+    println!("=== Agrona Rust Microbenchmarks (quick={quick}, mt_only={mt_only}) ===");
+
+    if !mt_only {
 
     // 1. IntArrayListBenchmark (size = 16, 1024, 65536)
     for size in [16usize, 1024, 65536] {
@@ -441,5 +464,277 @@ fn main() {
     bench("AsciiSequenceView::wrap+eq", 50_000 * scale, || {
         view_a.wrap(&aligned_128, 0, cupcake.len());
         black_box(view_a == view_b);
+    });
+    } // !mt_only
+
+    run_mt_benchmarks(scale);
+}
+
+fn run_mt_benchmarks(scale: u64) {
+    println!("\n=== Multi-Threaded Contention Benchmarks ===");
+    let mt_ops = 200_000 * scale;
+
+    // 1. SPSC queue (1P1C)
+    bench_mt("MT::OneToOneConcurrentArrayQueue(1P1C)", mt_ops, || {
+        let (mut prod, mut cons) = OneToOneConcurrentArrayQueue::new(1024).split();
+        let barrier = Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                for i in 0..mt_ops {
+                    while prod.offer(i).is_err() {
+                        ThreadHints::on_spin_wait();
+                    }
+                }
+            });
+            s.spawn(|| {
+                barrier.wait();
+                let mut count = 0u64;
+                let mut acc = 0u64;
+                while count < mt_ops {
+                    if let Some(v) = cons.poll() {
+                        acc = acc.wrapping_add(v);
+                        count += 1;
+                    } else {
+                        ThreadHints::on_spin_wait();
+                    }
+                }
+                black_box(acc);
+            });
+        });
+        String::new()
+    });
+
+    // 2. MPSC queue (2P1C)
+    bench_mt("MT::ManyToOneConcurrentArrayQueue(2P1C)", mt_ops, || {
+        let (prod, mut cons) = ManyToOneConcurrentArrayQueue::new(1024).split();
+        let half = mt_ops / 2;
+        let total = half * 2;
+        let barrier = Barrier::new(3);
+        std::thread::scope(|s| {
+            for p in 0..2u64 {
+                let ph = prod.clone();
+                let bar = &barrier;
+                s.spawn(move || {
+                    bar.wait();
+                    let base = p * half;
+                    for i in 0..half {
+                        while ph.offer(base + i).is_err() {
+                            ThreadHints::on_spin_wait();
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                barrier.wait();
+                let mut count = 0u64;
+                let mut acc = 0u64;
+                while count < total {
+                    if let Some(v) = cons.poll() {
+                        acc = acc.wrapping_add(v);
+                        count += 1;
+                    } else {
+                        ThreadHints::on_spin_wait();
+                    }
+                }
+                black_box(acc);
+            });
+        });
+        String::new()
+    });
+
+    // 3. MPMC queue (2P2C)
+    bench_mt("MT::ManyToManyConcurrentArrayQueue(2P2C)", mt_ops, || {
+        let q = ManyToManyConcurrentArrayQueue::new(1024);
+        let half = mt_ops / 2;
+        let barrier = Barrier::new(4);
+        std::thread::scope(|s| {
+            for p in 0..2u64 {
+                let qref = &q;
+                let bar = &barrier;
+                s.spawn(move || {
+                    bar.wait();
+                    let base = p * half;
+                    for i in 0..half {
+                        while qref.offer(base + i).is_err() {
+                            ThreadHints::on_spin_wait();
+                        }
+                    }
+                });
+            }
+            for _ in 0..2 {
+                let qref = &q;
+                let bar = &barrier;
+                s.spawn(move || {
+                    bar.wait();
+                    let mut count = 0u64;
+                    let mut acc = 0u64;
+                    while count < half {
+                        if let Some(v) = qref.poll() {
+                            acc = acc.wrapping_add(v);
+                            count += 1;
+                        } else {
+                            ThreadHints::on_spin_wait();
+                        }
+                    }
+                    black_box(acc);
+                });
+            }
+        });
+        String::new()
+    });
+
+    // 4. OneToOneRingBuffer (1P1C, 32B)
+    bench_mt("MT::OneToOneRingBuffer(1P1C, 32B)", mt_ops, || {
+        let rb = OneToOneRingBuffer::new(AlignedBuffer::new(
+            65536 + RingBufferDescriptor::TRAILER_LENGTH,
+        ))
+        .unwrap();
+        let barrier = Barrier::new(2);
+        let payload = [0x5Au8; 32];
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                for _ in 0..mt_ops {
+                    while !rb.write(1, &payload).unwrap() {
+                        ThreadHints::on_spin_wait();
+                    }
+                }
+            });
+            s.spawn(|| {
+                barrier.wait();
+                let mut count = 0u64;
+                while count < mt_ops {
+                    let read = rb.read_fn(|_, _, _, len| {
+                        black_box(len);
+                    }, 64);
+                    if read == 0 {
+                        ThreadHints::on_spin_wait();
+                    } else {
+                        count += read as u64;
+                    }
+                }
+            });
+        });
+        String::new()
+    });
+
+    // 5. ManyToOneRingBuffer (2P1C, 32B)
+    bench_mt("MT::ManyToOneRingBuffer(2P1C, 32B)", mt_ops, || {
+        let rb = ManyToOneRingBuffer::new(AlignedBuffer::new(
+            65536 + RingBufferDescriptor::TRAILER_LENGTH,
+        ))
+        .unwrap();
+        let half = mt_ops / 2;
+        let total = half * 2;
+        let barrier = Barrier::new(3);
+        let payload = [0x3Cu8; 32];
+        std::thread::scope(|s| {
+            for _ in 0..2 {
+                let rb_ref = &rb;
+                let bar = &barrier;
+                s.spawn(move || {
+                    bar.wait();
+                    for _ in 0..half {
+                        while !rb_ref.write(1, &payload).unwrap() {
+                            ThreadHints::on_spin_wait();
+                        }
+                    }
+                });
+            }
+            s.spawn(|| {
+                barrier.wait();
+                let mut count = 0u64;
+                while count < total {
+                    let read = rb.read_fn(|_, _, _, len| {
+                        black_box(len);
+                    }, 64);
+                    if read == 0 {
+                        ThreadHints::on_spin_wait();
+                    } else {
+                        count += read as u64;
+                    }
+                }
+            });
+        });
+        String::new()
+    });
+
+    // 6. Broadcast (1P2C, 32B) - lock-free bounded drain (no deadlock even when receivers lap)
+    bench_mt("MT::Broadcast(1P2C, 32B)", mt_ops, || {
+        let buf = Arc::new(AlignedBuffer::new(
+            65536 + BroadcastBufferDescriptor::TRAILER_LENGTH,
+        ));
+        let done = AtomicBool::new(false);
+        let barrier = Barrier::new(3);
+        let payload = [0x7Eu8; 32];
+        let mut rx_stats = [(0u64, 0i64); 2];
+
+        std::thread::scope(|s| {
+            let mut tx = BroadcastTransmitter::new(Arc::clone(&buf)).unwrap();
+            let bar = &barrier;
+            let done_ref = &done;
+            s.spawn(move || {
+                bar.wait();
+                for _ in 0..mt_ops {
+                    tx.transmit(1, &payload).unwrap();
+                }
+                done_ref.store(true, Ordering::Release);
+            });
+
+            let (left, right) = rx_stats.split_at_mut(1);
+            for slot in [&mut left[0], &mut right[0]] {
+                let rx = BroadcastReceiver::new(Arc::clone(&buf)).unwrap();
+                let mut crx = CopyBroadcastReceiver::new(rx);
+                let bar = &barrier;
+                let done_ref = &done;
+                s.spawn(move || {
+                    bar.wait();
+                    let mut received = 0u64;
+                    loop {
+                        let n = crx
+                            .receive_fn(|_, _, _, len| {
+                                black_box(len);
+                            })
+                            .unwrap_or(0);
+                        if n > 0 {
+                            received += n as u64;
+                        } else if done_ref.load(Ordering::Acquire) {
+                            break;
+                        } else {
+                            ThreadHints::on_spin_wait();
+                        }
+                    }
+                    *slot = (received, crx.receiver().lapped_count());
+                });
+            }
+        });
+
+        format!(
+            "rx0={}/lap0={}, rx1={}/lap1={}",
+            rx_stats[0].0, rx_stats[0].1, rx_stats[1].0, rx_stats[1].1
+        )
+    });
+
+    // 7. SnowflakeIdGenerator (4T contention)
+    bench_mt("MT::SnowflakeIdGenerator(4T)", mt_ops, || {
+        let gen = SnowflakeIdGenerator::new(0).unwrap();
+        let per_thread = mt_ops / 4;
+        let barrier = Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                let gref = &gen;
+                let bar = &barrier;
+                s.spawn(move || {
+                    bar.wait();
+                    let mut last = 0i64;
+                    for _ in 0..per_thread {
+                        last = gref.next_id();
+                    }
+                    black_box(last);
+                });
+            }
+        });
+        String::new()
     });
 }

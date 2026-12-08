@@ -71,6 +71,25 @@ impl RecordDescriptor {
 
 /// Single-producer broadcast transmitter over an off-heap ring buffer, byte-for-byte compatible
 /// with `org.agrona.concurrent.broadcast.BroadcastTransmitter`.
+///
+/// # Example
+/// ```
+/// use std::sync::Arc;
+/// use agrona::buffer::{AlignedBuffer, DirectBuffer};
+/// use agrona::concurrent::broadcast::{
+///     BroadcastBufferDescriptor, BroadcastReceiver, BroadcastTransmitter, CopyBroadcastReceiver,
+/// };
+///
+/// let buf = Arc::new(AlignedBuffer::new(1024 + BroadcastBufferDescriptor::TRAILER_LENGTH));
+/// let mut tx = BroadcastTransmitter::new(Arc::clone(&buf)).unwrap();
+/// let mut rx = CopyBroadcastReceiver::new(BroadcastReceiver::new(buf).unwrap());
+///
+/// tx.transmit(3, b"event").unwrap();
+/// assert_eq!(rx.receive_fn(|ty, b, o, l| {
+///     assert_eq!(ty, 3);
+///     assert_eq!(&b.as_slice()[o..o + l], b"event");
+/// }).unwrap(), 1);
+/// ```
 pub struct BroadcastTransmitter<B: AtomicBuffer = UnsafeBuffer> {
     buffer: B,
     capacity: usize,

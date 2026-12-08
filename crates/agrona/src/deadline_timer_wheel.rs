@@ -46,6 +46,22 @@ impl TimeUnit {
 
 /// Scalable deadline timer wheel with O(1) schedule and cancel, matching
 /// `org.agrona.DeadlineTimerWheel` (including commit #414 re-arming during expired tick poll).
+///
+/// # Example
+/// ```
+/// use agrona::{DeadlineTimerWheel, TimeUnit};
+///
+/// let mut wheel = DeadlineTimerWheel::new(TimeUnit::Milliseconds, 0, 1, 8).unwrap();
+/// let id = wheel.schedule_timer(5);
+/// let mut expired = Vec::new();
+/// for now in 0..=6 {
+///     wheel.poll(now, 4, |_, _, _, tid| {
+///         expired.push(tid);
+///         true
+///     });
+/// }
+/// assert_eq!(expired, vec![id]);
+/// ```
 #[derive(Debug, Clone)]
 pub struct DeadlineTimerWheel {
     time_unit: TimeUnit,

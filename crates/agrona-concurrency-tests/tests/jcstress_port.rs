@@ -60,7 +60,7 @@ fn jcstress_snowflake_uniqueness_test() {
 fn jcstress_snowflake_advance_clock_test() {
     for _ in 0..ITERATIONS {
         let gen = Arc::new(
-            SnowflakeIdGenerator::with_clock(0, 0, 0, 0, AtomicTickClock(AtomicI64::new(1)))
+            SnowflakeIdGenerator::with_clock(0, 0, 0, 0, AtomicTickClock(AtomicI64::new(0)))
                 .unwrap(),
         );
         let b = Arc::new(Barrier::new(2));

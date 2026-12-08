@@ -1,11 +1,13 @@
-# Agrona Rust Port (`agrona` v2.8.1)
+# Agrona Rust Port (`agrona` v2.9.0)
 
 Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Java repository intact alongside the Cargo workspace (`Cargo.toml` + `crates/`).
 
-## Workspace Crates
-- `crates/agrona`: Core library (zero external dependencies; POSIX FFI via `src/sys.rs`, optional `disable-bounds-checks` Cargo feature).
+## Workspace Crates & Tooling
+- `crates/agrona`: Core library (zero external dependencies; POSIX FFI via `src/sys.rs`, optional `disable-bounds-checks` Cargo feature, crate `README.md`, runnable doc-tests, and `examples/`).
+- `crates/agrona-cli` (`agrona-inspect`): Read-only shared-memory and off-heap IPC inspector (`mark-file`, `error-log`, `counters`, `ring-buffer`, `broadcast`, `hexdump`).
 - `crates/agrona-concurrency-tests`: Multi-threaded stress suite porting all 20 JCStress tests (`SnowflakeIdGenerator`, `UnsafeBuffer`, `ManyToOneRingBuffer`, `OneToOneRingBuffer`) plus sustained queue, broadcast, counters, and error-log stress tests.
-- `crates/agrona-benchmarks`: Microbenchmark runner (`--quick` or full) porting all 8 JMH benchmarks plus hardware CRC, map, ring buffer, and SPSC queue benchmarks.
+- `crates/agrona-benchmarks`: Microbenchmark runner (`--quick`, `--mt-only`, or full) porting all 8 JMH benchmarks, hardware CRC, collection, ring-buffer, and 7 multi-threaded contention benchmarks.
+- `.github/workflows/rust-ci.yml`: Linux + macOS Rust CI, Miri verification, and MSRV (`1.80.0`) checks.
 
 ## Java-to-Rust Module Mapping
 | Java Package / Class | Rust Module / Type | Notes |

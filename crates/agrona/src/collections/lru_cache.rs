@@ -9,6 +9,22 @@ const NONE: u32 = u32::MAX;
 
 /// Fixed-capacity O(1) true-LRU cache (`IntLruCache` / `LongLruCache`) backed by a flat
 /// intrusive doubly-linked list and an open-addressing `Prim2PrimHashMap<K, u32>` index.
+///
+/// # Example
+/// ```
+/// use std::cell::RefCell;
+/// use std::rc::Rc;
+/// use agrona::collections::IntLruCache;
+///
+/// let evicted = Rc::new(RefCell::new(Vec::new()));
+/// let ev = Rc::clone(&evicted);
+/// let mut cache = IntLruCache::try_new(2, |k| Some(k * 10), move |v| ev.borrow_mut().push(v)).unwrap();
+/// assert_eq!(cache.lookup(1), Some(&10));
+/// assert_eq!(cache.lookup(2), Some(&20));
+/// assert_eq!(cache.lookup(1), Some(&10)); // promotes key 1
+/// assert_eq!(cache.lookup(3), Some(&30)); // evicts LRU key 2
+/// assert_eq!(*evicted.borrow(), vec![20]);
+/// ```
 pub struct PrimLruCache<K: PrimitiveInt, V, Factory, Closer>
 where
     Factory: FnMut(K) -> Option<V>,

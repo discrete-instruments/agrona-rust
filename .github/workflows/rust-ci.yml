@@ -1,0 +1,95 @@
+name: Rust CI
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - 'crates/**'
+      - '.github/workflows/rust-ci.yml'
+  pull_request:
+    branches:
+      - master
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - 'crates/**'
+      - '.github/workflows/rust-ci.yml'
+
+concurrency:
+  group: rust-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run workspace debug tests
+        run: cargo test --workspace
+      - name: Run workspace release tests
+        run: cargo test --workspace --release
+      - name: Run tests with bounds checks disabled
+        run: cargo test -p agrona --features disable-bounds-checks
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build documentation
+        env:
+          RUSTDOCFLAGS: '-D warnings'
+        run: cargo doc --workspace --no-deps
+      - name: Run examples
+        run: |
+          cargo run -p agrona --example ipc_ringbuffer
+          cargo run -p agrona --example agent_pipeline
+      - name: Run quick benchmarks
+        run: cargo run --release -p agrona-benchmarks -- --quick
+
+  miri:
+    name: Miri (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Run Miri on lib unit tests
+        env:
+          MIRIFLAGS: '-Zmiri-disable-isolation'
+        run: cargo +nightly miri test -p agrona --lib
+      - name: Run Miri on collections regressions
+        env:
+          MIRIFLAGS: '-Zmiri-disable-isolation'
+        run: cargo +nightly miri test -p agrona --test collections_regressions
+      - name: Run Miri on wire compatibility tests
+        env:
+          MIRIFLAGS: '-Zmiri-disable-isolation'
+        run: cargo +nightly miri test -p agrona --test wire_compat
+
+  msrv:
+    name: MSRV 1.80.0 (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.80.0
+      - name: Check MSRV compatibility
+        run: cargo check --workspace --all-targets

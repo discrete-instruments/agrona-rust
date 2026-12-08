@@ -112,6 +112,22 @@ struct LogState {
 
 /// Append-only off-heap log of distinct errors with observation counts and timestamps,
 /// byte-for-byte wire-compatible with `org.agrona.concurrent.errors.DistinctErrorLog`.
+///
+/// # Example
+/// ```
+/// use agrona::buffer::AlignedBuffer;
+/// use agrona::concurrent::errors::{DistinctErrorLog, ErrorLogReader};
+///
+/// let log = DistinctErrorLog::new(AlignedBuffer::new(2048)).unwrap();
+/// assert!(log.record_message("connection reset"));
+/// assert!(log.record_message("connection reset"));
+///
+/// let entries = ErrorLogReader::read(log.buffer(), 0, |count, _, _, text| {
+///     assert_eq!(count, 2);
+///     assert_eq!(text, "connection reset");
+/// });
+/// assert_eq!(entries, 1);
+/// ```
 pub struct DistinctErrorLog<B: AtomicBuffer = UnsafeBuffer, C: EpochClock = SystemEpochClock> {
     buffer: B,
     clock: C,

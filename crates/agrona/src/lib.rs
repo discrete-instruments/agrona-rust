@@ -13,6 +13,23 @@
 //! - [`checksum`]: Hardware-accelerated (`aarch64` CRC / `x86_64` SSE4.2) and slicing-by-8
 //!   software [`Crc32`] and [`Crc32c`].
 //! - [`deadline_timer_wheel`], [`mark_file`], [`io_util`], [`system_util`], [`io`], [`sbe`].
+//!
+//! # Quickstart
+//! ```
+//! use agrona::buffer::{AlignedBuffer, DirectBuffer};
+//! use agrona::concurrent::ringbuffer::{OneToOneRingBuffer, RingBuffer, RingBufferDescriptor};
+//!
+//! let buf = AlignedBuffer::new(1024 + RingBufferDescriptor::TRAILER_LENGTH);
+//! let rb = OneToOneRingBuffer::new(buf).unwrap();
+//! assert!(rb.write(1, b"hello agrona").unwrap());
+//!
+//! let mut received = Vec::new();
+//! let count = rb.read_fn(|msg_type, buffer, offset, len| {
+//!     received.push((msg_type, buffer.as_slice()[offset..offset + len].to_vec()));
+//! }, 1);
+//! assert_eq!(count, 1);
+//! assert_eq!(received, vec![(1, b"hello agrona".to_vec())]);
+//! ```
 
 pub mod ascii_encoding;
 pub mod bit_util;

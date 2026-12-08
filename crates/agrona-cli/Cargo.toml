@@ -1,0 +1,15 @@
+[package]
+name = "agrona-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Read-only shared-memory and off-heap IPC inspection CLI for Agrona buffers"
+
+[[bin]]
+name = "agrona-inspect"
+path = "src/main.rs"
+
+[dependencies]
+agrona = { path = "../agrona" }

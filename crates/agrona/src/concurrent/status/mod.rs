@@ -350,6 +350,17 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
 
 /// Allocator and lifecycle manager for off-heap counters matching
 /// `org.agrona.concurrent.status.CountersManager`.
+///
+/// # Example
+/// ```
+/// use agrona::buffer::AlignedBuffer;
+/// use agrona::concurrent::status::CountersManager;
+///
+/// let mut mgr = CountersManager::new(AlignedBuffer::new(512 * 2), AlignedBuffer::new(128 * 2)).unwrap();
+/// let id = mgr.allocate("frames-rx").unwrap();
+/// mgr.set_counter_value(id, 42).unwrap();
+/// assert_eq!(mgr.reader().get_counter_value(id).unwrap(), 42);
+/// ```
 pub struct CountersManager<
     M: AtomicBuffer = UnsafeBuffer,
     V: AtomicBuffer = UnsafeBuffer,

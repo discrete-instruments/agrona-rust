@@ -156,7 +156,7 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
 
             if ts > old_ts {
                 let new_ts_seq = (ts as u64) << self.node_id_and_sequence_bits;
-                match self.timestamp_sequence.compare_exchange_weak(
+                match self.timestamp_sequence.compare_exchange(
                     old_ts_seq,
                     new_ts_seq,
                     Ordering::AcqRel,
@@ -171,7 +171,7 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
                 let old_seq = old_ts_seq & max_seq;
                 if old_seq < max_seq {
                     let new_ts_seq = old_ts_seq + 1;
-                    match self.timestamp_sequence.compare_exchange_weak(
+                    match self.timestamp_sequence.compare_exchange(
                         old_ts_seq,
                         new_ts_seq,
                         Ordering::AcqRel,
@@ -201,7 +201,7 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
 
             if ts > old_ts {
                 let new_ts_seq = (ts as u64) << self.node_id_and_sequence_bits;
-                match self.timestamp_sequence.compare_exchange_weak(
+                match self.timestamp_sequence.compare_exchange(
                     old_ts_seq,
                     new_ts_seq,
                     Ordering::AcqRel,
@@ -216,7 +216,7 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
                 let old_seq = old_ts_seq & max_seq;
                 if old_seq < max_seq {
                     let new_ts_seq = old_ts_seq + 1;
-                    match self.timestamp_sequence.compare_exchange_weak(
+                    match self.timestamp_sequence.compare_exchange(
                         old_ts_seq,
                         new_ts_seq,
                         Ordering::AcqRel,
