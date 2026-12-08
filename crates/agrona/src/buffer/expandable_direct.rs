@@ -1,9 +1,11 @@
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use std::alloc::{alloc_zeroed, dealloc, realloc, Layout};
 
 use crate::bit_util::CACHE_LINE_LENGTH;
-use crate::buffer::{DirectBuffer, MutableDirectBuffer};
+use crate::buffer::{compare_slices_signed, DirectBuffer, MutableDirectBuffer};
 
 /// Cache-line aligned expandable off-heap buffer growing by 1.5× matching
 /// `org.agrona.ExpandableDirectByteBuffer`, freeing old allocations immediately via RAII.
@@ -163,6 +165,42 @@ impl PartialOrd for ExpandableDirectByteBuffer {
 
 impl Ord for ExpandableDirectByteBuffer {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.compare_signed(other)
+        compare_slices_signed(self.as_slice(), other.as_slice())
+    }
+}
+
+impl Hash for ExpandableDirectByteBuffer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl AsRef<[u8]> for ExpandableDirectByteBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for ExpandableDirectByteBuffer {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Deref for ExpandableDirectByteBuffer {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for ExpandableDirectByteBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
     }
 }

@@ -9,10 +9,11 @@ use crate::collections::hashing::{Hashing, DEFAULT_LOAD_FACTOR};
 use crate::collections::validate_load_factor;
 use crate::error::AgronaError;
 
-/// Open-addressing hash set for owned `T` values supporting `Borrow<Q>` lookups, optional resize
-/// notification, and backward-shift deletion.
+/// Open-addressing hash set for owned `T` values supporting 1-byte H2 metadata tags,
+/// `Borrow<Q>` lookups, optional resize notification, and branchless backward-shift deletion.
 pub struct ObjectHashSet<T: Eq + Hash> {
     occupied: BitSet,
+    ctrl: Box<[u8]>,
     values: Box<[MaybeUninit<T>]>,
     load_factor: f32,
     resize_threshold: usize,
@@ -38,6 +39,7 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
 
         Ok(Self {
             occupied: BitSet::new(cap),
+            ctrl: vec![0u8; cap].into_boxed_slice(),
             values: Self::alloc_uninit(cap),
             load_factor,
             resize_threshold: (cap as f32 * load_factor) as usize,
@@ -80,20 +82,21 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     }
 
     #[inline]
-    fn find_slot<Q>(&self, value: &Q) -> (usize, bool)
+    fn find_slot_tagged<Q>(&self, value: &Q) -> (usize, bool, u8)
     where
         T: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let mask = self.mask();
-        let mut index = Hashing::hash_object_masked(value, mask);
+        let (mut index, tag) = Hashing::hash_object_slot_and_tag(value, mask);
         loop {
-            // SAFETY: `index` is masked to `values.len() - 1`.
-            if unsafe { !self.occupied.get_unchecked(index) } {
-                return (index, false);
+            // SAFETY: `index` is masked to `ctrl.len() - 1 == values.len() - 1`.
+            let c = unsafe { *self.ctrl.get_unchecked(index) };
+            if c == 0 {
+                return (index, false, tag);
             }
-            if unsafe { self.values.get_unchecked(index).assume_init_ref() }.borrow() == value {
-                return (index, true);
+            if c == tag && unsafe { self.values.get_unchecked(index).assume_init_ref() }.borrow() == value {
+                return (index, true, tag);
             }
             index = (index + 1) & mask;
         }
@@ -105,7 +108,7 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         T: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.find_slot(value).1
+        self.find_slot_tagged(value).1
     }
 
     #[inline]
@@ -114,7 +117,7 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         T: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (idx, found) = self.find_slot(value);
+        let (idx, found, _) = self.find_slot_tagged(value);
         if found {
             Some(unsafe { self.values.get_unchecked(idx).assume_init_ref() })
         } else {
@@ -124,17 +127,22 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
 
     #[inline]
     pub fn add(&mut self, value: T) -> bool {
-        let (idx, found) = self.find_slot(&value);
+        let (mut idx, found, mut tag) = self.find_slot_tagged(&value);
         if found {
             return false;
         }
+        let resized = self.size + 1 > self.resize_threshold;
+        if resized {
+            self.increase_capacity();
+            (idx, _, tag) = self.find_slot_tagged(&value);
+        }
         unsafe {
+            *self.ctrl.get_unchecked_mut(idx) = tag;
             self.values.get_unchecked_mut(idx).write(value);
             self.occupied.set_unchecked(idx);
         }
         self.size += 1;
-        if self.size > self.resize_threshold {
-            self.increase_capacity();
+        if resized {
             if let Some(ref mut cb) = self.resize_notifier {
                 cb(self.resize_threshold);
             }
@@ -148,16 +156,19 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         T: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (idx, found) = self.find_slot(value);
+        let (idx, found, _) = self.find_slot_tagged(value);
         if !found {
             return false;
         }
-        unsafe {
-            self.values.get_unchecked_mut(idx).assume_init_drop();
+        let v = unsafe {
+            let v = self.values.get_unchecked(idx).assume_init_read();
+            *self.ctrl.get_unchecked_mut(idx) = 0;
             self.occupied.clear_unchecked(idx);
-        }
+            v
+        };
         self.size -= 1;
         self.compact_chain(idx);
+        drop(v);
         true
     }
 
@@ -167,19 +178,20 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         let mut index = delete_index;
         loop {
             index = (index + 1) & mask;
-            if unsafe { !self.occupied.get_unchecked(index) } {
+            let c = unsafe { *self.ctrl.get_unchecked(index) };
+            if c == 0 {
                 break;
             }
-            let hash = Hashing::hash_object_masked(
+            let (hash, _) = Hashing::hash_object_slot_and_tag(
                 unsafe { self.values.get_unchecked(index).assume_init_ref() },
                 mask,
             );
-            if (index < hash && (hash <= delete_index || delete_index <= index))
-                || (hash <= delete_index && delete_index <= index)
-            {
+            if (delete_index.wrapping_sub(hash) & mask) < (index.wrapping_sub(hash) & mask) {
                 unsafe {
                     let v = self.values.get_unchecked(index).assume_init_read();
                     self.values.get_unchecked_mut(delete_index).write(v);
+                    *self.ctrl.get_unchecked_mut(delete_index) = c;
+                    *self.ctrl.get_unchecked_mut(index) = 0;
                     self.occupied.set_unchecked(delete_index);
                     self.occupied.clear_unchecked(index);
                 }
@@ -192,19 +204,41 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         if self.size == 0 {
             return;
         }
-        for idx in self.occupied.iter_ones() {
-            unsafe { self.values[idx].assume_init_drop() };
+        let mut cursor = 0usize;
+        while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
+            unsafe { *self.ctrl.get_unchecked_mut(idx) = 0 };
+            self.size -= 1;
+            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+            drop(v);
         }
-        self.occupied.clear_all();
-        self.size = 0;
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.size.saturating_add(additional);
+        if needed > self.resize_threshold {
+            let ideal = ((needed as f64) / (self.load_factor as f64)).ceil() as usize;
+            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
+                ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
+            )
+            .expect("capacity overflow");
+            while ((new_cap as f32 * self.load_factor) as usize) < needed {
+                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+            }
+            if new_cap > self.values.len() {
+                self.rehash(new_cap);
+            }
+        }
     }
 
     pub fn compact(&mut self) {
-        let ideal = ((self.size as f64) * (1.0_f64 / self.load_factor as f64)).round() as usize;
-        let new_cap = BitUtil::find_next_positive_power_of_two_usize(
+        let ideal = ((self.size as f64) / (self.load_factor as f64)).ceil() as usize;
+        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
             ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
         )
         .expect("capacity overflow");
+        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
+            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+        }
         if new_cap < self.values.len() {
             self.rehash(new_cap);
         }
@@ -218,23 +252,49 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     }
 
     fn rehash(&mut self, new_capacity: usize) {
-        let mut new_occupied = BitSet::new(new_capacity);
-        let mut new_values = Self::alloc_uninit(new_capacity);
-        let mask = new_capacity - 1;
-
-        for idx in self.occupied.iter_ones() {
-            let v = unsafe { self.values[idx].assume_init_read() };
-            let mut dst = Hashing::hash_object_masked(&v, mask);
-            while new_occupied.get(dst) {
-                dst = (dst + 1) & mask;
+        struct RehashGuard<T> {
+            occupied: BitSet,
+            ctrl: Box<[u8]>,
+            values: Box<[MaybeUninit<T>]>,
+        }
+        impl<T> Drop for RehashGuard<T> {
+            fn drop(&mut self) {
+                let mut cursor = 0usize;
+                while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
+                    unsafe {
+                        let v = self.values.get_unchecked(idx).assume_init_read();
+                        drop(v);
+                    }
+                }
             }
-            new_values[dst].write(v);
-            new_occupied.set(dst);
         }
 
-        self.occupied.clear_all();
-        self.occupied = new_occupied;
-        self.values = new_values;
+        let mut guard = RehashGuard::<T> {
+            occupied: BitSet::new(new_capacity),
+            ctrl: vec![0u8; new_capacity].into_boxed_slice(),
+            values: Self::alloc_uninit(new_capacity),
+        };
+        let mask = new_capacity - 1;
+        let total_size = self.size;
+        let mut cursor = 0usize;
+
+        while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
+            unsafe { *self.ctrl.get_unchecked_mut(idx) = 0 };
+            self.size -= 1;
+            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+            let (mut dst, tag) = Hashing::hash_object_slot_and_tag(&v, mask);
+            while guard.ctrl[dst] != 0 {
+                dst = (dst + 1) & mask;
+            }
+            guard.ctrl[dst] = tag;
+            guard.values[dst].write(v);
+            guard.occupied.set(dst);
+        }
+
+        self.occupied = core::mem::replace(&mut guard.occupied, BitSet::new(0));
+        self.ctrl = core::mem::replace(&mut guard.ctrl, Box::new([]));
+        self.values = core::mem::replace(&mut guard.values, Box::new([]));
+        self.size = total_size;
         self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
     }
 
@@ -253,13 +313,16 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
             if unsafe { self.occupied.get_unchecked(idx) }
                 && !predicate(unsafe { self.values.get_unchecked(idx).assume_init_ref() })
             {
-                unsafe {
-                    self.values.get_unchecked_mut(idx).assume_init_drop();
+                let v = unsafe {
+                    let v = self.values.get_unchecked(idx).assume_init_read();
+                    *self.ctrl.get_unchecked_mut(idx) = 0;
                     self.occupied.clear_unchecked(idx);
-                }
+                    v
+                };
                 self.size -= 1;
                 self.compact_chain(idx);
                 changed = true;
+                drop(v);
             }
         }
         changed
@@ -306,6 +369,25 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     }
 
     #[inline]
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.len() <= other.len() && other.contains_all(self)
+    }
+
+    #[inline]
+    pub fn is_superset(&self, other: &Self) -> bool {
+        other.is_subset(self)
+    }
+
+    #[inline]
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        if self.len() <= other.len() {
+            self.iter().all(|v| !other.contains(v))
+        } else {
+            other.iter().all(|v| !self.contains(v))
+        }
+    }
+
+    #[inline]
     pub fn iter(&self) -> ObjectHashSetIter<'_, T> {
         ObjectHashSetIter {
             ones: self.occupied.iter_ones(),
@@ -333,6 +415,7 @@ impl<T: Eq + Hash + Clone> Clone for ObjectHashSet<T> {
             Self::with_capacity(self.capacity(), self.load_factor).expect("valid clone config");
         for idx in self.occupied.iter_ones() {
             let v = unsafe { self.values[idx].assume_init_ref() }.clone();
+            cloned.ctrl[idx] = self.ctrl[idx];
             cloned.values[idx].write(v);
             cloned.occupied.set(idx);
             cloned.size += 1;
@@ -378,3 +461,95 @@ impl<'a, T: Eq + Hash> Iterator for ObjectHashSetIter<'a, T> {
 }
 
 impl<T: Eq + Hash> ExactSizeIterator for ObjectHashSetIter<'_, T> {}
+
+impl<T: Eq + Hash> FromIterator<T> for ObjectHashSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut set = Self::new();
+        if lower > 0 {
+            set.reserve(lower);
+        }
+        for item in iter {
+            set.add(item);
+        }
+        set
+    }
+}
+
+impl<T: Eq + Hash> Extend<T> for ObjectHashSet<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for item in iter {
+            self.add(item);
+        }
+    }
+}
+
+impl<'a, T: Eq + Hash> IntoIterator for &'a ObjectHashSet<T> {
+    type Item = &'a T;
+    type IntoIter = ObjectHashSetIter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub struct ObjectHashSetIntoIter<T: Eq + Hash> {
+    occupied: BitSet,
+    values: Box<[MaybeUninit<T>]>,
+    word_cursor: usize,
+    remaining: usize,
+}
+
+impl<T: Eq + Hash> Iterator for ObjectHashSetIntoIter<T> {
+    type Item = T;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let idx = self.occupied.take_next_one(&mut self.word_cursor)?;
+        self.remaining -= 1;
+        Some(unsafe { self.values.get_unchecked(idx).assume_init_read() })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<T: Eq + Hash> ExactSizeIterator for ObjectHashSetIntoIter<T> {}
+
+impl<T: Eq + Hash> Drop for ObjectHashSetIntoIter<T> {
+    fn drop(&mut self) {
+        while let Some(idx) = self.occupied.take_next_one(&mut self.word_cursor) {
+            self.remaining -= 1;
+            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+            drop(v);
+        }
+    }
+}
+
+impl<T: Eq + Hash> IntoIterator for ObjectHashSet<T> {
+    type Item = T;
+    type IntoIter = ObjectHashSetIntoIter<T>;
+
+    fn into_iter(mut self) -> Self::IntoIter {
+        let occupied = core::mem::replace(&mut self.occupied, BitSet::new(0));
+        self.ctrl = Box::new([]);
+        let values = core::mem::replace(&mut self.values, Box::new([]));
+        let remaining = self.size;
+        self.size = 0;
+        ObjectHashSetIntoIter {
+            occupied,
+            values,
+            word_cursor: 0,
+            remaining,
+        }
+    }
+}

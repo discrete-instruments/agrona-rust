@@ -1,7 +1,7 @@
 use core::fmt;
 
 use crate::collections::hashing::{Hashing, DEFAULT_LOAD_FACTOR};
-use crate::collections::prim2obj_map::Prim2ObjectHashMap;
+use crate::collections::prim2obj_map::{Prim2ObjectEntry, Prim2ObjectHashMap};
 use crate::error::AgronaError;
 
 /// Two-int compound key map to inline values `V`, backed by `Prim2ObjectHashMap<i64, V>`.
@@ -126,6 +126,28 @@ impl<V> BiInt2ObjectMap<V> {
     }
 
     #[inline]
+    pub fn reserve(&mut self, additional: usize) {
+        self.inner.reserve(additional);
+    }
+
+    #[inline]
+    pub fn entry(&mut self, key_part_a: i32, key_part_b: i32) -> Prim2ObjectEntry<'_, i64, V> {
+        self.inner
+            .entry(Hashing::compound_key(key_part_a, key_part_b))
+    }
+
+    #[inline]
+    pub fn retain<F: FnMut(i32, i32, &mut V) -> bool>(&mut self, mut predicate: F) {
+        self.inner.retain(|compound, v| {
+            predicate(
+                Hashing::unpack_key_a(compound),
+                Hashing::unpack_key_b(compound),
+                v,
+            )
+        });
+    }
+
+    #[inline]
     pub fn for_each<F: FnMut(i32, i32, &V)>(&self, mut consumer: F) {
         for (compound, v) in self.inner.iter() {
             consumer(
@@ -145,6 +167,62 @@ impl<V> BiInt2ObjectMap<V> {
                 v,
             )
         })
+    }
+
+    #[inline]
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (i32, i32, &mut V)> + '_ {
+        self.inner.iter_mut().map(|(compound, v)| {
+            (
+                Hashing::unpack_key_a(compound),
+                Hashing::unpack_key_b(compound),
+                v,
+            )
+        })
+    }
+
+    #[inline]
+    pub fn keys(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.inner
+            .keys()
+            .map(|compound| (Hashing::unpack_key_a(compound), Hashing::unpack_key_b(compound)))
+    }
+
+    #[inline]
+    pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
+        self.inner.values()
+    }
+
+    #[inline]
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> + '_ {
+        self.inner.values_mut()
+    }
+}
+
+impl<V> FromIterator<(i32, i32, V)> for BiInt2ObjectMap<V> {
+    fn from_iter<I: IntoIterator<Item = (i32, i32, V)>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut map = Self::new();
+        if lower > 0 {
+            map.reserve(lower);
+        }
+        for (a, b, v) in iter {
+            map.put(a, b, v);
+        }
+        map
+    }
+}
+
+impl<V> Extend<(i32, i32, V)> for BiInt2ObjectMap<V> {
+    fn extend<I: IntoIterator<Item = (i32, i32, V)>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for (a, b, v) in iter {
+            self.put(a, b, v);
+        }
     }
 }
 

@@ -10,8 +10,10 @@ use crate::collections::{validate_load_factor, PrimitiveInt};
 use crate::error::AgronaError;
 
 /// Open-addressing hash map from owned `K` keys to primitive integer values (`Object2IntHashMap` /
-/// `Object2LongHashMap`), supporting `Borrow<Q>` zero-allocation lookups.
+/// `Object2LongHashMap`), supporting 1-byte H2 metadata tags, `Borrow<Q>` zero-allocation lookups,
+/// and branchless backward-shift deletion.
 pub struct Object2PrimHashMap<K: Eq + Hash, V: PrimitiveInt> {
+    ctrl: Box<[u8]>,
     keys: Box<[MaybeUninit<K>]>,
     values: Box<[V]>,
     load_factor: f32,
@@ -41,6 +43,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
         .ok_or_else(|| AgronaError::InvalidArgument("initial_capacity overflow".to_string()))?;
 
         Ok(Self {
+            ctrl: vec![0u8; cap].into_boxed_slice(),
             keys: Self::alloc_uninit_keys(cap),
             values: Self::alloc_values(cap, missing_value),
             load_factor,
@@ -93,20 +96,21 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
     }
 
     #[inline]
-    fn find_slot<Q>(&self, key: &Q) -> (usize, bool)
+    fn find_slot_tagged<Q>(&self, key: &Q) -> (usize, bool, u8)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let mask = self.mask();
-        let mut index = Hashing::hash_object_masked(key, mask);
+        let (mut index, tag) = Hashing::hash_object_slot_and_tag(key, mask);
         loop {
-            // SAFETY: `index` is masked to `values.len() - 1` which equals `keys.len() - 1`.
-            if unsafe { *self.values.get_unchecked(index) } == self.missing_value {
-                return (index, false);
+            // SAFETY: `index` is masked to `ctrl.len() - 1 == keys.len() - 1`.
+            let c = unsafe { *self.ctrl.get_unchecked(index) };
+            if c == 0 {
+                return (index, false, tag);
             }
-            if unsafe { self.keys.get_unchecked(index).assume_init_ref() }.borrow() == key {
-                return (index, true);
+            if c == tag && unsafe { self.keys.get_unchecked(index).assume_init_ref() }.borrow() == key {
+                return (index, true, tag);
             }
             index = (index + 1) & mask;
         }
@@ -118,7 +122,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (idx, found) = self.find_slot(key);
+        let (idx, found, _) = self.find_slot_tagged(key);
         if found {
             // SAFETY: `idx < values.len()`.
             unsafe { *self.values.get_unchecked(idx) }
@@ -133,7 +137,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (idx, found) = self.find_slot(key);
+        let (idx, found, _) = self.find_slot_tagged(key);
         if found {
             // SAFETY: `idx < values.len()`.
             Some(unsafe { *self.values.get_unchecked(idx) })
@@ -157,7 +161,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.find_slot(key).1
+        self.find_slot_tagged(key).1
     }
 
     pub fn contains_value(&self, value: V) -> bool {
@@ -182,7 +186,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
             value != self.missing_value,
             "cannot accept missing_value as a mapped value"
         );
-        let (idx, found) = self.find_slot(&key);
+        let (mut idx, found, mut tag) = self.find_slot_tagged(&key);
         if found {
             unsafe {
                 let old = *self.values.get_unchecked(idx);
@@ -190,54 +194,211 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
                 Some(old)
             }
         } else {
+            if self.size + 1 > self.resize_threshold {
+                self.increase_capacity();
+                (idx, _, tag) = self.find_slot_tagged(&key);
+            }
             unsafe {
+                *self.ctrl.get_unchecked_mut(idx) = tag;
                 self.keys.get_unchecked_mut(idx).write(key);
                 *self.values.get_unchecked_mut(idx) = value;
             }
             self.size += 1;
-            if self.size > self.resize_threshold {
-                self.increase_capacity();
-            }
             None
         }
     }
 
     pub fn put_if_absent(&mut self, key: K, value: V) -> Option<V> {
         assert!(value != self.missing_value);
-        let (idx, found) = self.find_slot(&key);
+        let (mut idx, found, mut tag) = self.find_slot_tagged(&key);
         if found {
             Some(unsafe { *self.values.get_unchecked(idx) })
         } else {
+            if self.size + 1 > self.resize_threshold {
+                self.increase_capacity();
+                (idx, _, tag) = self.find_slot_tagged(&key);
+            }
             unsafe {
+                *self.ctrl.get_unchecked_mut(idx) = tag;
                 self.keys.get_unchecked_mut(idx).write(key);
                 *self.values.get_unchecked_mut(idx) = value;
             }
             self.size += 1;
-            if self.size > self.resize_threshold {
-                self.increase_capacity();
-            }
             None
         }
     }
 
+    pub fn replace(&mut self, key: K, value: V) -> Option<V> {
+        assert!(value != self.missing_value);
+        let (idx, found, _) = self.find_slot_tagged(&key);
+        if found {
+            let old = unsafe { *self.values.get_unchecked(idx) };
+            unsafe { *self.values.get_unchecked_mut(idx) = value };
+            Some(old)
+        } else {
+            None
+        }
+    }
+
+    pub fn replace_if<Q>(&mut self, key: &Q, old_value: V, new_value: V) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        assert!(new_value != self.missing_value);
+        if old_value == self.missing_value {
+            return false;
+        }
+        let (idx, found, _) = self.find_slot_tagged(key);
+        if found && unsafe { *self.values.get_unchecked(idx) } == old_value {
+            unsafe { *self.values.get_unchecked_mut(idx) = new_value };
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn compute_if_absent<F: FnOnce(&K) -> V>(&mut self, key: K, mapping_fn: F) -> Option<V> {
-        let (idx, found) = self.find_slot(&key);
+        let (mut idx, found, mut tag) = self.find_slot_tagged(&key);
         if found {
             return Some(unsafe { *self.values.get_unchecked(idx) });
         }
         let val = mapping_fn(&key);
         if val != self.missing_value {
+            if self.size + 1 > self.resize_threshold {
+                self.increase_capacity();
+                (idx, _, tag) = self.find_slot_tagged(&key);
+            }
             unsafe {
+                *self.ctrl.get_unchecked_mut(idx) = tag;
                 self.keys.get_unchecked_mut(idx).write(key);
                 *self.values.get_unchecked_mut(idx) = val;
             }
             self.size += 1;
-            if self.size > self.resize_threshold {
-                self.increase_capacity();
-            }
             Some(val)
         } else {
             None
+        }
+    }
+
+    pub fn compute_if_present<Q, F: FnOnce(&K, V) -> V>(
+        &mut self,
+        key: &Q,
+        remapping_fn: F,
+    ) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (idx, found, _) = self.find_slot_tagged(key);
+        if !found {
+            return None;
+        }
+        let old = unsafe { *self.values.get_unchecked(idx) };
+        let new_val = remapping_fn(unsafe { self.keys.get_unchecked(idx).assume_init_ref() }, old);
+        if new_val != self.missing_value {
+            unsafe { *self.values.get_unchecked_mut(idx) = new_val };
+            Some(new_val)
+        } else {
+            let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
+            unsafe {
+                *self.ctrl.get_unchecked_mut(idx) = 0;
+                *self.values.get_unchecked_mut(idx) = self.missing_value;
+            }
+            self.size -= 1;
+            self.compact_chain(idx);
+            drop(k);
+            None
+        }
+    }
+
+    pub fn compute<F: FnOnce(&K, Option<V>) -> Option<V>>(
+        &mut self,
+        key: K,
+        remapping_fn: F,
+    ) -> Option<V> {
+        let (mut idx, found, mut tag) = self.find_slot_tagged(&key);
+        if found {
+            let old = unsafe { *self.values.get_unchecked(idx) };
+            match remapping_fn(unsafe { self.keys.get_unchecked(idx).assume_init_ref() }, Some(old)) {
+                Some(new_val) => {
+                    assert!(new_val != self.missing_value);
+                    unsafe { *self.values.get_unchecked_mut(idx) = new_val };
+                    Some(new_val)
+                }
+                None => {
+                    let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
+                    unsafe {
+                        *self.ctrl.get_unchecked_mut(idx) = 0;
+                        *self.values.get_unchecked_mut(idx) = self.missing_value;
+                    }
+                    self.size -= 1;
+                    self.compact_chain(idx);
+                    drop(k);
+                    None
+                }
+            }
+        } else {
+            match remapping_fn(&key, None) {
+                Some(new_val) => {
+                    assert!(new_val != self.missing_value);
+                    if self.size + 1 > self.resize_threshold {
+                        self.increase_capacity();
+                        (idx, _, tag) = self.find_slot_tagged(&key);
+                    }
+                    unsafe {
+                        *self.ctrl.get_unchecked_mut(idx) = tag;
+                        self.keys.get_unchecked_mut(idx).write(key);
+                        *self.values.get_unchecked_mut(idx) = new_val;
+                    }
+                    self.size += 1;
+                    Some(new_val)
+                }
+                None => None,
+            }
+        }
+    }
+
+    pub fn merge<F: FnOnce(V, V) -> Option<V>>(
+        &mut self,
+        key: K,
+        value: V,
+        remapping_fn: F,
+    ) -> Option<V> {
+        assert!(value != self.missing_value);
+        let (mut idx, found, mut tag) = self.find_slot_tagged(&key);
+        if !found {
+            if self.size + 1 > self.resize_threshold {
+                self.increase_capacity();
+                (idx, _, tag) = self.find_slot_tagged(&key);
+            }
+            unsafe {
+                *self.ctrl.get_unchecked_mut(idx) = tag;
+                self.keys.get_unchecked_mut(idx).write(key);
+                *self.values.get_unchecked_mut(idx) = value;
+            }
+            self.size += 1;
+            Some(value)
+        } else {
+            let old = unsafe { *self.values.get_unchecked(idx) };
+            match remapping_fn(old, value) {
+                Some(new_val) => {
+                    assert!(new_val != self.missing_value);
+                    unsafe { *self.values.get_unchecked_mut(idx) = new_val };
+                    Some(new_val)
+                }
+                None => {
+                    let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
+                    unsafe {
+                        *self.ctrl.get_unchecked_mut(idx) = 0;
+                        *self.values.get_unchecked_mut(idx) = self.missing_value;
+                    }
+                    self.size -= 1;
+                    self.compact_chain(idx);
+                    drop(k);
+                    None
+                }
+            }
         }
     }
 
@@ -247,18 +408,44 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (idx, found) = self.find_slot(key);
+        let (idx, found, _) = self.find_slot_tagged(key);
         if !found {
             return None;
         }
         let old = unsafe { *self.values.get_unchecked(idx) };
+        let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
         unsafe {
-            self.keys.get_unchecked_mut(idx).assume_init_drop();
+            *self.ctrl.get_unchecked_mut(idx) = 0;
             *self.values.get_unchecked_mut(idx) = self.missing_value;
         }
         self.size -= 1;
         self.compact_chain(idx);
+        drop(k);
         Some(old)
+    }
+
+    pub fn remove_entry<Q>(&mut self, key: &Q, value: V) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if value == self.missing_value {
+            return false;
+        }
+        let (idx, found, _) = self.find_slot_tagged(key);
+        if found && unsafe { *self.values.get_unchecked(idx) } == value {
+            let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
+            unsafe {
+                *self.ctrl.get_unchecked_mut(idx) = 0;
+                *self.values.get_unchecked_mut(idx) = self.missing_value;
+            }
+            self.size -= 1;
+            self.compact_chain(idx);
+            drop(k);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn retain<F: FnMut(&K, V) -> bool>(&mut self, mut predicate: F) {
@@ -268,9 +455,9 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
         let len = self.values.len();
         let mask = len - 1;
         let stop = self
-            .values
+            .ctrl
             .iter()
-            .position(|&v| v == self.missing_value)
+            .position(|&c| c == 0)
             .expect("open-addressing table always has an empty slot");
         for step in (1..len).rev() {
             let idx = (stop + step) & mask;
@@ -278,12 +465,14 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
             if v != self.missing_value {
                 let keep = predicate(unsafe { self.keys.get_unchecked(idx).assume_init_ref() }, v);
                 if !keep {
+                    let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
                     unsafe {
-                        self.keys.get_unchecked_mut(idx).assume_init_drop();
+                        *self.ctrl.get_unchecked_mut(idx) = 0;
                         *self.values.get_unchecked_mut(idx) = self.missing_value;
                     }
                     self.size -= 1;
                     self.compact_chain(idx);
+                    drop(k);
                 }
             }
         }
@@ -295,21 +484,22 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
         let mut index = delete_index;
         loop {
             index = (index + 1) & mask;
-            let v = unsafe { *self.values.get_unchecked(index) };
-            if v == self.missing_value {
+            let c = unsafe { *self.ctrl.get_unchecked(index) };
+            if c == 0 {
                 break;
             }
-            let hash = Hashing::hash_object_masked(
+            let (hash, _) = Hashing::hash_object_slot_and_tag(
                 unsafe { self.keys.get_unchecked(index).assume_init_ref() },
                 mask,
             );
-            if (index < hash && (hash <= delete_index || delete_index <= index))
-                || (hash <= delete_index && delete_index <= index)
-            {
+            if (delete_index.wrapping_sub(hash) & mask) < (index.wrapping_sub(hash) & mask) {
                 unsafe {
                     let k = self.keys.get_unchecked(index).assume_init_read();
+                    let v = *self.values.get_unchecked(index);
                     self.keys.get_unchecked_mut(delete_index).write(k);
                     *self.values.get_unchecked_mut(delete_index) = v;
+                    *self.ctrl.get_unchecked_mut(delete_index) = c;
+                    *self.ctrl.get_unchecked_mut(index) = 0;
                     *self.values.get_unchecked_mut(index) = self.missing_value;
                 }
                 delete_index = index;
@@ -322,18 +512,40 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
             return;
         }
         for i in 0..self.values.len() {
-            if self.values[i] != self.missing_value {
-                unsafe { self.keys[i].assume_init_drop() };
+            if self.ctrl[i] != 0 {
+                self.ctrl[i] = 0;
                 self.values[i] = self.missing_value;
+                self.size -= 1;
+                let k = unsafe { self.keys[i].assume_init_read() };
+                drop(k);
             }
         }
-        self.size = 0;
+    }
+
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.size.saturating_add(additional);
+        if needed > self.resize_threshold {
+            let ideal = ((needed as f64) / (self.load_factor as f64)).ceil() as usize;
+            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
+                ideal.max(Self::MIN_CAPACITY),
+            )
+            .expect("capacity overflow");
+            while ((new_cap as f32 * self.load_factor) as usize) < needed {
+                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+            }
+            if new_cap > self.values.len() {
+                self.rehash(new_cap);
+            }
+        }
     }
 
     pub fn compact(&mut self) {
-        let ideal = ((self.size as f64) * (1.0_f64 / self.load_factor as f64)).round() as usize;
-        let new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
+        let ideal = ((self.size as f64) / (self.load_factor as f64)).ceil() as usize;
+        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
             .expect("capacity overflow");
+        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
+            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+        }
         if new_cap < self.values.len() {
             self.rehash(new_cap);
         }
@@ -347,26 +559,51 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimHashMap<K, V> {
     }
 
     fn rehash(&mut self, new_capacity: usize) {
-        let mut new_keys = Self::alloc_uninit_keys(new_capacity);
+        struct RehashGuard<K> {
+            ctrl: Box<[u8]>,
+            keys: Box<[MaybeUninit<K>]>,
+        }
+        impl<K> Drop for RehashGuard<K> {
+            fn drop(&mut self) {
+                for i in 0..self.ctrl.len() {
+                    if self.ctrl[i] != 0 {
+                        self.ctrl[i] = 0;
+                        let k = unsafe { self.keys[i].assume_init_read() };
+                        drop(k);
+                    }
+                }
+            }
+        }
+
+        let mut guard = RehashGuard::<K> {
+            ctrl: vec![0u8; new_capacity].into_boxed_slice(),
+            keys: Self::alloc_uninit_keys(new_capacity),
+        };
         let mut new_values = Self::alloc_values(new_capacity, self.missing_value);
         let mask = new_capacity - 1;
+        let total_size = self.size;
 
         for i in 0..self.values.len() {
-            let v = self.values[i];
-            if v != self.missing_value {
+            if self.ctrl[i] != 0 {
+                let v = self.values[i];
                 let k = unsafe { self.keys[i].assume_init_read() };
+                self.ctrl[i] = 0;
                 self.values[i] = self.missing_value;
-                let mut dst = Hashing::hash_object_masked(&k, mask);
-                while new_values[dst] != self.missing_value {
+                self.size -= 1;
+                let (mut dst, tag) = Hashing::hash_object_slot_and_tag(&k, mask);
+                while guard.ctrl[dst] != 0 {
                     dst = (dst + 1) & mask;
                 }
-                new_keys[dst].write(k);
+                guard.ctrl[dst] = tag;
+                guard.keys[dst].write(k);
                 new_values[dst] = v;
             }
         }
 
-        self.keys = new_keys;
+        self.ctrl = core::mem::replace(&mut guard.ctrl, Box::new([]));
+        self.keys = core::mem::replace(&mut guard.keys, Box::new([]));
         self.values = new_values;
+        self.size = total_size;
         self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
     }
 
@@ -410,11 +647,12 @@ impl<K: Eq + Hash + Clone, V: PrimitiveInt> Clone for Object2PrimHashMap<K, V> {
             Self::with_capacity(self.capacity(), self.load_factor, self.missing_value)
                 .expect("valid clone config");
         for i in 0..self.values.len() {
-            let v = self.values[i];
-            if v != self.missing_value {
+            let c = self.ctrl[i];
+            if c != 0 {
                 let k = unsafe { self.keys[i].assume_init_ref() }.clone();
+                cloned.ctrl[i] = c;
                 cloned.keys[i].write(k);
-                cloned.values[i] = v;
+                cloned.values[i] = self.values[i];
                 cloned.size += 1;
             }
         }
@@ -481,3 +719,41 @@ impl<'a, K: Eq + Hash, V: PrimitiveInt> Iterator for Object2PrimIter<'a, K, V> {
 }
 
 impl<K: Eq + Hash, V: PrimitiveInt> ExactSizeIterator for Object2PrimIter<'_, K, V> {}
+
+impl<K: Eq + Hash, V: PrimitiveInt> FromIterator<(K, V)> for Object2PrimHashMap<K, V> {
+    fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut map = Self::default();
+        if lower > 0 {
+            map.reserve(lower);
+        }
+        for (k, v) in iter {
+            map.put(k, v);
+        }
+        map
+    }
+}
+
+impl<K: Eq + Hash, V: PrimitiveInt> Extend<(K, V)> for Object2PrimHashMap<K, V> {
+    fn extend<I: IntoIterator<Item = (K, V)>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for (k, v) in iter {
+            self.put(k, v);
+        }
+    }
+}
+
+impl<'a, K: Eq + Hash, V: PrimitiveInt> IntoIterator for &'a Object2PrimHashMap<K, V> {
+    type Item = (&'a K, V);
+    type IntoIter = Object2PrimIter<'a, K, V>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}

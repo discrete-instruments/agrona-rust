@@ -1,24 +1,29 @@
 use core::cell::{Cell, UnsafeCell};
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::bit_util::BitUtil;
 use crate::concurrent::queues::Pipe;
 use crate::concurrent::CachePadded;
 use crate::error::AgronaError;
+use crate::hints::ThreadHints;
 
-/// Lock-free Multi-Producer Single-Consumer bounded array queue with inline `MaybeUninit<T>`
-/// slots, matching `org.agrona.concurrent.ManyToOneConcurrentArrayQueue`.
+struct Slot<T> {
+    ready: AtomicU8,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+/// Lock-free Multi-Producer Single-Consumer bounded array queue with colocated inline `Slot<T>`
+/// storage, matching `org.agrona.concurrent.ManyToOneConcurrentArrayQueue`.
 pub struct ManyToOneConcurrentArrayQueue<T> {
-    tail: CachePadded<AtomicUsize>,
-    shared_head_cache: CachePadded<AtomicUsize>,
-    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicU64>,
+    shared_head_cache: CachePadded<AtomicU64>,
+    head: CachePadded<AtomicU64>,
     capacity: usize,
     mask: usize,
-    ready: Box<[AtomicU8]>,
-    buffer: Box<[UnsafeCell<MaybeUninit<T>>]>,
+    slots: Box<[Slot<T>]>,
 }
 
 unsafe impl<T: Send> Send for ManyToOneConcurrentArrayQueue<T> {}
@@ -32,20 +37,20 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
                     "requested_capacity={requested_capacity} overflows"
                 ))
             })?;
-        let mut ready_vec = Vec::with_capacity(capacity);
-        let mut val_vec = Vec::with_capacity(capacity);
+        let mut vec = Vec::with_capacity(capacity);
         for _ in 0..capacity {
-            ready_vec.push(AtomicU8::new(0));
-            val_vec.push(UnsafeCell::new(MaybeUninit::uninit()));
+            vec.push(Slot {
+                ready: AtomicU8::new(0),
+                value: UnsafeCell::new(MaybeUninit::uninit()),
+            });
         }
         Ok(Self {
-            tail: CachePadded::new(AtomicUsize::new(0)),
-            shared_head_cache: CachePadded::new(AtomicUsize::new(0)),
-            head: CachePadded::new(AtomicUsize::new(0)),
+            tail: CachePadded::new(AtomicU64::new(0)),
+            shared_head_cache: CachePadded::new(AtomicU64::new(0)),
+            head: CachePadded::new(AtomicU64::new(0)),
             capacity,
             mask: capacity - 1,
-            ready: ready_vec.into_boxed_slice(),
-            buffer: val_vec.into_boxed_slice(),
+            slots: vec.into_boxed_slice(),
         })
     }
 
@@ -75,29 +80,29 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
 
     #[inline]
     pub fn added_count(&self) -> u64 {
-        self.tail.load(Ordering::SeqCst) as u64
+        self.tail.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn removed_count(&self) -> u64 {
-        self.head.load(Ordering::SeqCst) as u64
+        self.head.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        let h = self.head.load(Ordering::SeqCst);
-        let t = self.tail.load(Ordering::SeqCst);
+        let h = self.head.load(Ordering::Acquire);
+        let t = self.tail.load(Ordering::Acquire);
         h >= t
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        let mut h_before = self.head.load(Ordering::SeqCst);
+        let mut h_before = self.head.load(Ordering::Acquire);
         loop {
-            let t = self.tail.load(Ordering::SeqCst);
-            let h_after = self.head.load(Ordering::SeqCst);
+            let t = self.tail.load(Ordering::Acquire);
+            let h_after = self.head.load(Ordering::Acquire);
             if h_before == h_after {
-                return t.saturating_sub(h_after).min(self.capacity);
+                return (t.saturating_sub(h_after) as usize).min(self.capacity);
             }
             h_before = h_after;
         }
@@ -107,34 +112,36 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
     #[inline]
     pub fn offer(&self, item: T) -> Result<(), T> {
         let mut head_cache = self.shared_head_cache.load(Ordering::Acquire);
+        let cap = self.capacity as u64;
+        let mut current_tail = self.tail.load(Ordering::Relaxed);
         loop {
-            let current_tail = self.tail.load(Ordering::Relaxed);
-            if current_tail.wrapping_sub(head_cache) >= self.capacity {
+            let offer_limit = head_cache.saturating_add(cap);
+            if current_tail >= offer_limit {
                 let current_head = self.head.load(Ordering::Acquire);
-                if current_tail.wrapping_sub(current_head) >= self.capacity {
+                if current_tail >= current_head.saturating_add(cap) {
                     return Err(item);
                 }
                 head_cache = current_head;
                 self.shared_head_cache.store(current_head, Ordering::Release);
             }
-            if self
-                .tail
-                .compare_exchange_weak(
-                    current_tail,
-                    current_tail.wrapping_add(1),
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                )
-                .is_ok()
-            {
-                let idx = current_tail & self.mask;
-                // SAFETY: `current_tail` slot is exclusively owned until `ready` is set to 1, and
-                // `idx` is masked to `capacity - 1`.
-                unsafe {
-                    (*self.buffer.get_unchecked(idx).get()).write(item);
-                    self.ready.get_unchecked(idx).store(1, Ordering::Release);
+            match self.tail.compare_exchange_weak(
+                current_tail,
+                current_tail + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    let idx = (current_tail as usize) & self.mask;
+                    // SAFETY: `current_tail` slot is exclusively owned until `ready` is set to 1.
+                    let slot = unsafe { self.slots.get_unchecked(idx) };
+                    unsafe { (*slot.value.get()).write(item) };
+                    slot.ready.store(1, Ordering::Release);
+                    return Ok(());
                 }
-                return Ok(());
+                Err(observed_tail) => {
+                    current_tail = observed_tail;
+                    ThreadHints::on_spin_wait();
+                }
             }
         }
     }
@@ -146,15 +153,16 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
     #[inline]
     pub unsafe fn poll_unchecked(&self) -> Option<T> {
         let current_head = self.head.load(Ordering::Relaxed);
-        let idx = current_head & self.mask;
+        let idx = (current_head as usize) & self.mask;
         // SAFETY: `idx` is masked to `capacity - 1`.
-        if self.ready.get_unchecked(idx).load(Ordering::Acquire) == 0 {
+        let slot = self.slots.get_unchecked(idx);
+        if slot.ready.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let item = (*self.buffer.get_unchecked(idx).get()).assume_init_read();
-        self.ready.get_unchecked(idx).store(0, Ordering::Relaxed);
+        let item = (*slot.value.get()).assume_init_read();
+        slot.ready.store(0, Ordering::Relaxed);
         self.head
-            .store(current_head.wrapping_add(1), Ordering::Release);
+            .store(current_head + 1, Ordering::Release);
         Some(item)
     }
 
@@ -165,11 +173,12 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
     #[inline]
     pub unsafe fn peek_unchecked(&self) -> Option<&T> {
         let current_head = self.head.load(Ordering::Relaxed);
-        let idx = current_head & self.mask;
-        if self.ready.get_unchecked(idx).load(Ordering::Acquire) == 0 {
+        let idx = (current_head as usize) & self.mask;
+        let slot = self.slots.get_unchecked(idx);
+        if slot.ready.load(Ordering::Acquire) == 0 {
             return None;
         }
-        Some((*self.buffer.get_unchecked(idx).get()).assume_init_ref())
+        Some((*slot.value.get()).assume_init_ref())
     }
 
     #[inline]
@@ -183,26 +192,45 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
     }
 
     pub fn clear(&mut self) {
-        while self.poll().is_some() {}
+        let limit = self.len();
+        unsafe { self.drain_unchecked(drop, limit) };
     }
 
-    /// Drains up to `limit` items from the single consumer thread, stopping at the first
-    /// empty or in-progress slot.
+    /// Drains up to `limit` items from the single consumer thread, batching the `head` Release
+    /// store and stopping at the first empty or in-progress slot.
     ///
     /// # Safety
     /// Must only be called from at most one consumer thread concurrently.
     pub unsafe fn drain_unchecked<F: FnMut(T)>(&self, mut consumer: F, limit: usize) -> usize {
-        let mut current_head = self.head.load(Ordering::Relaxed);
+        if limit == 0 {
+            return 0;
+        }
+        struct HeadGuard<'a> {
+            head: &'a AtomicU64,
+            next_head: u64,
+        }
+        impl Drop for HeadGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.head.store(self.next_head, Ordering::Release);
+            }
+        }
+
+        let initial_head = self.head.load(Ordering::Relaxed);
+        let mut guard = HeadGuard {
+            head: &self.head,
+            next_head: initial_head,
+        };
         let mut count = 0usize;
         while count < limit {
-            let idx = current_head & self.mask;
-            if self.ready.get_unchecked(idx).load(Ordering::Acquire) == 0 {
+            let idx = (guard.next_head as usize) & self.mask;
+            let slot = self.slots.get_unchecked(idx);
+            if slot.ready.load(Ordering::Acquire) == 0 {
                 break;
             }
-            let item = (*self.buffer.get_unchecked(idx).get()).assume_init_read();
-            self.ready.get_unchecked(idx).store(0, Ordering::Relaxed);
-            current_head = current_head.wrapping_add(1);
-            self.head.store(current_head, Ordering::Release);
+            let item = (*slot.value.get()).assume_init_read();
+            slot.ready.store(0, Ordering::Relaxed);
+            guard.next_head += 1;
             consumer(item);
             count += 1;
         }
@@ -212,9 +240,9 @@ impl<T> ManyToOneConcurrentArrayQueue<T> {
 
 impl<T> Drop for ManyToOneConcurrentArrayQueue<T> {
     fn drop(&mut self) {
-        for (ready, val) in self.ready.iter().zip(self.buffer.iter()) {
-            if ready.load(Ordering::Acquire) != 0 {
-                unsafe { (*val.get()).assume_init_drop() };
+        for slot in self.slots.iter() {
+            if slot.ready.load(Ordering::Acquire) != 0 {
+                unsafe { (*slot.value.get()).assume_init_drop() };
             }
         }
     }
@@ -238,10 +266,7 @@ impl<T> Pipe<T> for ManyToOneConcurrentArrayQueue<T> {
     }
 
     fn drain<F: FnMut(T)>(&mut self, consumer: F) -> usize {
-        let limit = self
-            .tail
-            .load(Ordering::Acquire)
-            .wrapping_sub(self.head.load(Ordering::Relaxed));
+        let limit = self.len();
         unsafe { self.drain_unchecked(consumer, limit) }
     }
 
@@ -301,11 +326,7 @@ impl<T> MpscConsumer<T> {
 
     #[inline]
     pub fn drain<F: FnMut(T)>(&mut self, consumer: F) -> usize {
-        let limit = self
-            .inner
-            .tail
-            .load(Ordering::Acquire)
-            .wrapping_sub(self.inner.head.load(Ordering::Relaxed));
+        let limit = self.inner.len();
         unsafe { self.inner.drain_unchecked(consumer, limit) }
     }
 

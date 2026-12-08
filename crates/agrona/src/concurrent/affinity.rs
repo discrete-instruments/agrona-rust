@@ -30,15 +30,20 @@ impl ThreadAffinity {
                 });
             }
             let num_cpus = num_cpus as usize;
+            for (i, &cpu) in cpus.iter().enumerate() {
+                if (cpu as usize) >= num_cpus {
+                    return Err(ThreadAffinityError::InvalidArgument(format!(
+                        "cpu out of bounds for configured CPUs ({num_cpus}): cpus[{i}]={cpu}"
+                    )));
+                }
+            }
             let bits_per_word = usize::BITS as usize;
             let words = num_cpus.div_ceil(bits_per_word).max(1);
             let mut mask = vec![0usize; words];
             for &cpu in cpus {
                 let idx = cpu as usize;
                 let word = idx / bits_per_word;
-                if word < mask.len() {
-                    mask[word] |= 1usize << (idx % bits_per_word);
-                }
+                mask[word] |= 1usize << (idx % bits_per_word);
             }
             let rc = unsafe {
                 crate::sys::unix::sched_setaffinity(
@@ -79,26 +84,36 @@ impl ThreadAffinity {
                     source: std::io::Error::last_os_error(),
                 });
             }
-            let num_cpus = num_cpus as usize;
             let bits_per_word = usize::BITS as usize;
-            let words = num_cpus.div_ceil(bits_per_word).max(1);
-            let mut mask = vec![0usize; words];
-            let rc = unsafe {
-                crate::sys::unix::sched_getaffinity(
-                    tid,
-                    mask.len() * core::mem::size_of::<usize>(),
-                    mask.as_mut_ptr(),
-                )
-            };
-            if rc < 0 {
+            let min_words = 128usize.div_ceil(core::mem::size_of::<usize>());
+            let mut words = (num_cpus as usize).div_ceil(bits_per_word).max(min_words);
+            let mut mask;
+            loop {
+                mask = vec![0usize; words];
+                let rc = unsafe {
+                    crate::sys::unix::sched_getaffinity(
+                        tid,
+                        mask.len() * core::mem::size_of::<usize>(),
+                        mask.as_mut_ptr(),
+                    )
+                };
+                if rc >= 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(crate::sys::unix::EINVAL) && words < (1 << 16) {
+                    words *= 2;
+                    continue;
+                }
                 return Err(ThreadAffinityError::OsError {
                     tid,
                     action: "get",
-                    source: std::io::Error::last_os_error(),
+                    source: err,
                 });
             }
+            let max_bits = mask.len() * bits_per_word;
             let mut cpus = Vec::new();
-            for cpu in 0..num_cpus {
+            for cpu in 0..max_bits {
                 let word = cpu / bits_per_word;
                 let bit = cpu % bits_per_word;
                 if (mask[word] & (1usize << bit)) != 0 {

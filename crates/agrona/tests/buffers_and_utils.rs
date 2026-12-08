@@ -525,12 +525,13 @@ fn test_io_util_system_util_mark_file_console_generation_and_sbe() {
     impl MessageEncoderFlyweight for DummyMsg {}
 
     let ab = AlignedBuffer::new(16);
+    // SAFETY: `ab` outlives `dm` in this test scope.
     let mut dm = DummyMsg {
-        buf: ab.as_unsafe_buffer(),
+        buf: unsafe { ab.as_unsafe_buffer() },
         offset: 0,
         limit: 8,
     };
-    dm.wrap_message(&ab.as_unsafe_buffer(), 0, 8, 2);
+    dm.wrap_message(unsafe { &ab.as_unsafe_buffer() }, 0, 8, 2);
     assert_eq!(dm.sbe_decoded_length(), None);
     let mut s = String::new();
     dm.append_to(&mut s).unwrap();
@@ -644,4 +645,106 @@ fn test_ascii_padded_mark_file_offsets_and_timer_wheel_optimizations() {
     assert_eq!(wheel.timer_count(), 0);
     let c = wheel.schedule_timer(20);
     assert_eq!(c, a);
+}
+
+#[test]
+fn test_ascii_hex_timer_wheel_and_sequence_view_phase5_regressions() {
+    use core::hash::{Hash, Hasher};
+    use std::collections::hash_map::DefaultHasher;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    // 1. write_natural_int_ascii_from_end panics safely on negative or out-of-bounds.
+    let mut scratch = [b'0'; 8];
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = AsciiEncoding::write_natural_int_ascii_from_end(&mut scratch, -5, 4);
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = AsciiEncoding::write_natural_int_ascii_from_end(&mut scratch[..2], 1234, 2);
+    }))
+    .is_err());
+    let start = AsciiEncoding::write_natural_int_ascii_from_end(&mut scratch, 42, 8);
+    assert_eq!(start, 6);
+    assert_eq!(&scratch[start..], b"42");
+
+    // 2. BitUtil hex rejection & helpers
+    assert!(BitUtil::is_even_usize(0));
+    assert!(BitUtil::is_even_usize(14));
+    assert!(!BitUtil::is_even_usize(15));
+    assert!(BitUtil::from_hex("abc").is_err()); // odd length
+    assert!(BitUtil::from_hex("zz").is_err()); // non-hex
+    assert!(BitUtil::from_hex("é1").is_err()); // non-ASCII
+    assert!(catch_unwind(|| {
+        let _ = BitUtil::from_hex_bytes(b"0G");
+    })
+    .is_err());
+    let hex_s = BitUtil::to_hex_str_range("\x0a\u{00ff}\x12", 0, 2);
+    assert_eq!(hex_s, b"0aff");
+
+    // 3. DeadlineTimerWheel: TimeUnit::Minutes/Hours/Days, Clone, now == i64::MAX, re-entrant schedule+abort
+    assert!(TimeUnit::Milliseconds < TimeUnit::Minutes);
+    assert!(TimeUnit::Minutes < TimeUnit::Hours);
+    assert!(TimeUnit::Hours < TimeUnit::Days);
+
+    let mut wheel = DeadlineTimerWheel::new(TimeUnit::Milliseconds, 0, 1, 8).unwrap();
+    let tid = wheel.schedule_timer(5);
+    let cloned = wheel.clone();
+    assert_eq!(cloned.timer_count(), 1);
+    assert_eq!(cloned.deadline(tid), 5);
+
+    // Scheduling during poll + aborting the expired timer restores the original timer safely.
+    let mut resched = None;
+    let mut aborted_once = false;
+    let mut wheel_abort =
+        DeadlineTimerWheel::with_initial_allocation(TimeUnit::Milliseconds, 0, 1, 8, 2).unwrap();
+    let first_id = wheel_abort.schedule_timer(0);
+    let expired = wheel_abort.poll(0, 10, |w, _, _, id| {
+        if !aborted_once && id == first_id {
+            aborted_once = true;
+            // Re-entrant schedule onto another spoke or same spoke must not clobber slot of `first_id`.
+            resched = Some(w.schedule_timer(0));
+            return false;
+        }
+        true
+    });
+    assert_eq!(expired, 0);
+    assert_eq!(wheel_abort.timer_count(), 2);
+    assert_eq!(wheel_abort.deadline(first_id), 0);
+    let r_id = resched.unwrap();
+    assert_ne!(r_id, first_id);
+    assert_eq!(wheel_abort.deadline(r_id), 0);
+
+    // Advance clock near i64::MAX (NULL_DEADLINE): active timers scheduled at i64::MAX - 1 must expire cleanly.
+    let mut max_wheel =
+        DeadlineTimerWheel::new(TimeUnit::Milliseconds, i64::MAX - 5, 1, 8).unwrap();
+    let max_tid = max_wheel.schedule_timer(i64::MAX - 1);
+    assert_ne!(max_tid, DeadlineTimerWheel::NULL_DEADLINE);
+    let mut got_max = false;
+    while max_wheel.timer_count() > 0 {
+        max_wheel.poll(i64::MAX, 10, |_, _, _, id| {
+            if id == max_tid {
+                got_max = true;
+            }
+            true
+        });
+    }
+    assert!(got_max);
+
+    // 4. AsciiSequenceView as_bytes, Eq, Ord, Hash
+    let mut b1 = AlignedBuffer::new(16);
+    let mut b2 = AlignedBuffer::new(16);
+    b1.put_string_without_length_ascii(0, "alpha");
+    b2.put_string_without_length_ascii(2, "alpha");
+    let v1 = AsciiSequenceView::new(&b1, 0, 5);
+    let v2 = AsciiSequenceView::new(&b2, 2, 5);
+    assert_eq!(v1, v2);
+    assert_eq!(v1.as_bytes(), b"alpha");
+    let mut h1 = DefaultHasher::new();
+    let mut h2 = DefaultHasher::new();
+    v1.hash(&mut h1);
+    v2.hash(&mut h2);
+    assert_eq!(h1.finish(), h2.finish());
+    b2.put_string_without_length_ascii(2, "beta ");
+    let v3 = AsciiSequenceView::new(&b2, 2, 4);
+    assert_eq!(v1.cmp(&v3), Ordering::Less);
 }

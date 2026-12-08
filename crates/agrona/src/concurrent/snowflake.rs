@@ -1,4 +1,5 @@
-use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use crate::concurrent::clocks::{EpochClock, SystemEpochClock};
 use crate::concurrent::CachePadded;
@@ -10,26 +11,34 @@ pub trait IdGenerator: Send + Sync {
     fn next_id(&self) -> i64;
 }
 
+impl<T: IdGenerator + ?Sized> IdGenerator for &T {
+    #[inline]
+    fn next_id(&self) -> i64 {
+        (**self).next_id()
+    }
+}
+
+impl<T: IdGenerator + ?Sized> IdGenerator for Arc<T> {
+    #[inline]
+    fn next_id(&self) -> i64 {
+        (**self).next_id()
+    }
+}
+
 /// Lock-less Twitter Snowflake ID generator matching `org.agrona.concurrent.SnowflakeIdGenerator`
 /// bit-for-bit: `[63: sign=0][62..(N+S): rel_timestamp_ms][..(S): node_id][S-1..0: sequence]`.
 pub struct SnowflakeIdGenerator<C: EpochClock = SystemEpochClock> {
-    timestamp_sequence: CachePadded<AtomicI64>,
+    timestamp_sequence: CachePadded<AtomicU64>,
     node_id_and_sequence_bits: u32,
     sequence_bits: u32,
     max_node_id: i64,
     max_sequence: i64,
-    node_bits: i64,
+    node_bits: u64,
     timestamp_offset_ms: i64,
     clock: C,
 }
 
 impl SnowflakeIdGenerator<SystemEpochClock> {
-    pub const UNUSED_BITS: u32 = 1;
-    pub const EPOCH_BITS: u32 = 41;
-    pub const MAX_NODE_ID_AND_SEQUENCE_BITS: u32 = 22;
-    pub const NODE_ID_BITS_DEFAULT: u32 = 10;
-    pub const SEQUENCE_BITS_DEFAULT: u32 = 12;
-
     pub fn new(node_id: i64) -> Result<Self, AgronaError> {
         Self::with_clock(
             Self::NODE_ID_BITS_DEFAULT,
@@ -42,6 +51,12 @@ impl SnowflakeIdGenerator<SystemEpochClock> {
 }
 
 impl<C: EpochClock> SnowflakeIdGenerator<C> {
+    pub const UNUSED_BITS: u32 = 1;
+    pub const EPOCH_BITS: u32 = 41;
+    pub const MAX_NODE_ID_AND_SEQUENCE_BITS: u32 = 22;
+    pub const NODE_ID_BITS_DEFAULT: u32 = 10;
+    pub const SEQUENCE_BITS_DEFAULT: u32 = 12;
+
     pub fn with_clock(
         node_id_bits: u32,
         sequence_bits: u32,
@@ -51,11 +66,11 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
     ) -> Result<Self, AgronaError> {
         let node_id_and_sequence_bits = node_id_bits
             .checked_add(sequence_bits)
-            .filter(|&sum| sum <= SnowflakeIdGenerator::<SystemEpochClock>::MAX_NODE_ID_AND_SEQUENCE_BITS)
+            .filter(|&sum| sum <= Self::MAX_NODE_ID_AND_SEQUENCE_BITS)
             .ok_or_else(|| {
                 AgronaError::InvalidArgument(format!(
                     "too many bits used: node_id_bits={node_id_bits} + sequence_bits={sequence_bits} > {}",
-                    SnowflakeIdGenerator::<SystemEpochClock>::MAX_NODE_ID_AND_SEQUENCE_BITS
+                    Self::MAX_NODE_ID_AND_SEQUENCE_BITS
                 ))
             })?;
 
@@ -80,10 +95,10 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
         }
 
         let max_sequence = (1i64 << sequence_bits) - 1;
-        let node_bits = node_id << sequence_bits;
+        let node_bits = (node_id as u64) << sequence_bits;
 
         Ok(Self {
-            timestamp_sequence: CachePadded::new(AtomicI64::new(0)),
+            timestamp_sequence: CachePadded::new(AtomicU64::new(0)),
             node_id_and_sequence_bits,
             sequence_bits,
             max_node_id,
@@ -96,7 +111,7 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
 
     #[inline]
     pub fn node_id(&self) -> i64 {
-        self.node_bits >> self.sequence_bits
+        (self.node_bits >> self.sequence_bits) as i64
     }
 
     #[inline]
@@ -133,36 +148,42 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
     /// if the clock steps backward past sequence capacity, matching Java Agrona's protocol.
     #[inline]
     pub fn next_id(&self) -> i64 {
+        let max_seq = self.max_sequence as u64;
+        let mut old_ts_seq = self.timestamp_sequence.load(Ordering::Acquire);
         loop {
-            let old_ts_seq = self.timestamp_sequence.load(Ordering::SeqCst);
             let ts = self.clock.time() - self.timestamp_offset_ms;
-            let old_ts = ((old_ts_seq as u64) >> self.node_id_and_sequence_bits) as i64;
+            let old_ts = (old_ts_seq >> self.node_id_and_sequence_bits) as i64;
 
             if ts > old_ts {
-                let new_ts_seq = ts << self.node_id_and_sequence_bits;
-                if self
-                    .timestamp_sequence
-                    .compare_exchange(old_ts_seq, new_ts_seq, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    return new_ts_seq | self.node_bits;
+                let new_ts_seq = (ts as u64) << self.node_id_and_sequence_bits;
+                match self.timestamp_sequence.compare_exchange_weak(
+                    old_ts_seq,
+                    new_ts_seq,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return (new_ts_seq | self.node_bits) as i64,
+                    Err(observed) => {
+                        old_ts_seq = observed;
+                    }
                 }
             } else {
-                let old_seq = old_ts_seq & self.max_sequence;
-                if old_seq < self.max_sequence {
+                let old_seq = old_ts_seq & max_seq;
+                if old_seq < max_seq {
                     let new_ts_seq = old_ts_seq + 1;
-                    if self
-                        .timestamp_sequence
-                        .compare_exchange(
-                            old_ts_seq,
-                            new_ts_seq,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        )
-                        .is_ok()
-                    {
-                        return new_ts_seq | self.node_bits;
+                    match self.timestamp_sequence.compare_exchange_weak(
+                        old_ts_seq,
+                        new_ts_seq,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return (new_ts_seq | self.node_bits) as i64,
+                        Err(observed) => {
+                            old_ts_seq = observed;
+                        }
                     }
+                } else {
+                    old_ts_seq = self.timestamp_sequence.load(Ordering::Acquire);
                 }
             }
 
@@ -172,36 +193,42 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
 
     /// Cancellable variant of [`Self::next_id`] that returns `Err` if `cancel` becomes `true`.
     pub fn next_id_cancellable(&self, cancel: &AtomicBool) -> Result<i64, AgronaError> {
+        let max_seq = self.max_sequence as u64;
+        let mut old_ts_seq = self.timestamp_sequence.load(Ordering::Acquire);
         loop {
-            let old_ts_seq = self.timestamp_sequence.load(Ordering::SeqCst);
             let ts = self.clock.time() - self.timestamp_offset_ms;
-            let old_ts = ((old_ts_seq as u64) >> self.node_id_and_sequence_bits) as i64;
+            let old_ts = (old_ts_seq >> self.node_id_and_sequence_bits) as i64;
 
             if ts > old_ts {
-                let new_ts_seq = ts << self.node_id_and_sequence_bits;
-                if self
-                    .timestamp_sequence
-                    .compare_exchange(old_ts_seq, new_ts_seq, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
-                {
-                    return Ok(new_ts_seq | self.node_bits);
+                let new_ts_seq = (ts as u64) << self.node_id_and_sequence_bits;
+                match self.timestamp_sequence.compare_exchange_weak(
+                    old_ts_seq,
+                    new_ts_seq,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return Ok((new_ts_seq | self.node_bits) as i64),
+                    Err(observed) => {
+                        old_ts_seq = observed;
+                    }
                 }
             } else {
-                let old_seq = old_ts_seq & self.max_sequence;
-                if old_seq < self.max_sequence {
+                let old_seq = old_ts_seq & max_seq;
+                if old_seq < max_seq {
                     let new_ts_seq = old_ts_seq + 1;
-                    if self
-                        .timestamp_sequence
-                        .compare_exchange(
-                            old_ts_seq,
-                            new_ts_seq,
-                            Ordering::SeqCst,
-                            Ordering::SeqCst,
-                        )
-                        .is_ok()
-                    {
-                        return Ok(new_ts_seq | self.node_bits);
+                    match self.timestamp_sequence.compare_exchange_weak(
+                        old_ts_seq,
+                        new_ts_seq,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    ) {
+                        Ok(_) => return Ok((new_ts_seq | self.node_bits) as i64),
+                        Err(observed) => {
+                            old_ts_seq = observed;
+                        }
                     }
+                } else {
+                    old_ts_seq = self.timestamp_sequence.load(Ordering::Acquire);
                 }
             }
 

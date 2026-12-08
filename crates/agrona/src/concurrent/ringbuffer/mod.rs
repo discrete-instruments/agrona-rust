@@ -21,19 +21,24 @@ unsafe fn store_i64(ptr: *mut u8, offset: usize, value: i64, order: Ordering) {
 }
 
 #[inline(always)]
-unsafe fn cas_i64_seqcst(ptr: *mut u8, offset: usize, expected: i64, update: i64) -> i64 {
+unsafe fn fetch_add_i64(ptr: *mut u8, offset: usize, delta: i64, order: Ordering) -> i64 {
+    (&*(ptr.add(offset) as *const AtomicI64)).fetch_add(delta, order)
+}
+
+#[inline(always)]
+unsafe fn cas_i64_acqrel(ptr: *mut u8, offset: usize, expected: i64, update: i64) -> i64 {
     match (&*(ptr.add(offset) as *const AtomicI64)).compare_exchange(
         expected,
         update,
-        Ordering::SeqCst,
-        Ordering::SeqCst,
+        Ordering::AcqRel,
+        Ordering::Acquire,
     ) {
         Ok(v) | Err(v) => v,
     }
 }
 
 use crate::bit_util::{BitUtil, CACHE_LINE_LENGTH, SIZE_OF_INT};
-use crate::buffer::{AtomicBuffer, UnsafeBuffer};
+use crate::buffer::{AtomicBuffer, DirectBuffer, UnsafeBuffer};
 use crate::concurrent::{Action, ControlledMessageHandler, MessageHandler};
 use crate::error::AgronaError;
 
@@ -47,6 +52,7 @@ impl RingBufferDescriptor {
     pub const CORRELATION_COUNTER_OFFSET: usize = Self::HEAD_POSITION_OFFSET + CACHE_LINE_LENGTH * 2; // 512
     pub const CONSUMER_HEARTBEAT_OFFSET: usize = Self::CORRELATION_COUNTER_OFFSET + CACHE_LINE_LENGTH * 2; // 640
     pub const TRAILER_LENGTH: usize = Self::CONSUMER_HEARTBEAT_OFFSET + CACHE_LINE_LENGTH * 2; // 768
+    pub const MAX_CAPACITY: usize = 1 << 30;
 
     pub fn check_capacity(capacity: usize, min_capacity: usize) -> Result<usize, AgronaError> {
         if capacity <= Self::TRAILER_LENGTH {
@@ -56,11 +62,15 @@ impl RingBufferDescriptor {
             )));
         }
         let data_capacity = capacity - Self::TRAILER_LENGTH;
-        if !BitUtil::is_power_of_two_usize(data_capacity) || data_capacity < min_capacity {
+        if !BitUtil::is_power_of_two_usize(data_capacity)
+            || data_capacity < min_capacity
+            || data_capacity > Self::MAX_CAPACITY
+        {
             return Err(AgronaError::InvalidArgument(format!(
-                "capacity must be a positive power of 2 + TRAILER_LENGTH({}), >= min_capacity({}): data_capacity={}",
-                Self::TRAILER_LENGTH,
+                "capacity must be a positive power of 2 in {}..={} + TRAILER_LENGTH({}): data_capacity={}",
                 min_capacity,
+                Self::MAX_CAPACITY,
+                Self::TRAILER_LENGTH,
                 data_capacity
             )));
         }
@@ -114,10 +124,28 @@ pub trait RingBuffer {
     fn capacity(&self) -> usize;
     fn max_msg_length(&self) -> usize;
     fn write(&self, msg_type_id: i32, src: &[u8]) -> Result<bool, AgronaError>;
+
+    #[inline]
+    fn write_buffer(
+        &self,
+        msg_type_id: i32,
+        src: &dyn DirectBuffer,
+        src_index: usize,
+        length: usize,
+    ) -> Result<bool, AgronaError> {
+        src.bounds_check(src_index, length);
+        self.write(msg_type_id, &src.as_slice()[src_index..src_index + length])
+    }
+
     fn try_claim(&self, msg_type_id: i32, length: usize) -> Result<isize, AgronaError>;
     fn commit(&self, index: usize) -> Result<(), AgronaError>;
     fn abort(&self, index: usize) -> Result<(), AgronaError>;
     fn read<H: MessageHandler>(&self, handler: &mut H, message_count_limit: usize) -> usize;
+
+    #[inline]
+    fn read_all<H: MessageHandler>(&self, handler: &mut H) -> usize {
+        self.read(handler, usize::MAX)
+    }
 
     #[inline]
     fn read_fn<F>(&self, mut f: F, message_count_limit: usize) -> usize
@@ -132,6 +160,11 @@ pub trait RingBuffer {
         handler: &mut H,
         message_count_limit: usize,
     ) -> usize;
+
+    #[inline]
+    fn controlled_read_all<H: ControlledMessageHandler>(&self, handler: &mut H) -> usize {
+        self.controlled_read(handler, usize::MAX)
+    }
 
     #[inline]
     fn controlled_read_fn<F>(&self, mut f: F, message_count_limit: usize) -> usize
@@ -170,6 +203,7 @@ impl<B: AtomicBuffer> OneToOneRingBuffer<B> {
 
     pub fn new(buffer: B) -> Result<Self, AgronaError> {
         buffer.verify_alignment()?;
+        buffer.assert_writable();
         let capacity = RingBufferDescriptor::check_capacity(buffer.capacity(), Self::MIN_CAPACITY)?;
         let max_msg_length = if capacity == Self::MIN_CAPACITY {
             0
@@ -196,6 +230,11 @@ impl<B: AtomicBuffer> OneToOneRingBuffer<B> {
     }
 
     #[inline]
+    pub fn raw_buffer(&self) -> UnsafeBuffer {
+        self.view()
+    }
+
+    #[inline]
     fn check_msg_length(&self, length: usize) -> Result<(), AgronaError> {
         if length > self.max_msg_length {
             return Err(AgronaError::InvalidArgument(format!(
@@ -219,7 +258,7 @@ impl<B: AtomicBuffer> OneToOneRingBuffer<B> {
         let available_capacity = self.capacity as i64 - (tail - head);
 
         if (required_capacity as i64) > available_capacity {
-            head = unsafe { load_i64(ptr, self.head_position_index, Ordering::SeqCst) };
+            head = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
             if (required_capacity as i64) > (self.capacity as i64 - (tail - head)) {
                 return INSUFFICIENT_CAPACITY;
             }
@@ -243,7 +282,7 @@ impl<B: AtomicBuffer> OneToOneRingBuffer<B> {
             write_index = 0;
             let mut head_index = (head as usize) & mask;
             if required_capacity > head_index {
-                head = unsafe { load_i64(ptr, self.head_position_index, Ordering::SeqCst) };
+                head = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
                 head_index = (head as usize) & mask;
                 if required_capacity > head_index {
                     write_index = INSUFFICIENT_CAPACITY;
@@ -502,7 +541,7 @@ impl<B: AtomicBuffer> RingBuffer for OneToOneRingBuffer<B> {
         while guard.bytes_read < max_block_length && messages_read < message_count_limit {
             let record_index = head_index + guard.bytes_read;
             let record_length =
-                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::SeqCst) };
+                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::Acquire) };
             if record_length <= 0 {
                 break;
             }
@@ -570,7 +609,7 @@ impl<B: AtomicBuffer> RingBuffer for OneToOneRingBuffer<B> {
         while guard.bytes_read < max_block_length && messages_read < message_count_limit {
             let record_index = head_index + guard.bytes_read;
             let record_length =
-                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::SeqCst) };
+                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::Acquire) };
             if record_length <= 0 {
                 break;
             }
@@ -626,37 +665,36 @@ impl<B: AtomicBuffer> RingBuffer for OneToOneRingBuffer<B> {
 
     #[inline]
     fn next_correlation_id(&self) -> i64 {
-        self.buffer
-            .get_and_add_i64(self.correlation_id_counter_index, 1)
+        unsafe { fetch_add_i64(self.buffer.raw_ptr(), self.correlation_id_counter_index, 1, Ordering::AcqRel) }
     }
 
     #[inline]
     fn set_consumer_heartbeat_time(&self, time: i64) {
-        self.buffer
-            .put_i64_release(self.consumer_heartbeat_index, time);
+        unsafe { store_i64(self.buffer.raw_ptr(), self.consumer_heartbeat_index, time, Ordering::Release) };
     }
 
     #[inline]
     fn consumer_heartbeat_time(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.consumer_heartbeat_index)
+        unsafe { load_i64(self.buffer.raw_ptr(), self.consumer_heartbeat_index, Ordering::Acquire) }
     }
 
     #[inline]
     fn producer_position(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.tail_position_index)
+        unsafe { load_i64(self.buffer.raw_ptr(), self.tail_position_index, Ordering::Acquire) }
     }
 
     #[inline]
     fn consumer_position(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.head_position_index)
+        unsafe { load_i64(self.buffer.raw_ptr(), self.head_position_index, Ordering::Acquire) }
     }
 
     #[inline]
     fn size(&self) -> usize {
-        let mut head_before = self.buffer.get_i64_volatile(self.head_position_index);
+        let ptr = self.buffer.raw_ptr();
+        let mut head_before = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
         loop {
-            let tail = self.buffer.get_i64_volatile(self.tail_position_index);
-            let head_after = self.buffer.get_i64_volatile(self.head_position_index);
+            let tail = unsafe { load_i64(ptr, self.tail_position_index, Ordering::Acquire) };
+            let head_after = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
             if head_before == head_after {
                 return ((tail - head_after).max(0) as usize).min(self.capacity);
             }
@@ -683,6 +721,7 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
 
     pub fn new(buffer: B) -> Result<Self, AgronaError> {
         buffer.verify_alignment()?;
+        buffer.assert_writable();
         let capacity = RingBufferDescriptor::check_capacity(buffer.capacity(), Self::MIN_CAPACITY)?;
         let max_msg_length = if capacity == Self::MIN_CAPACITY {
             0
@@ -709,6 +748,11 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
     }
 
     #[inline]
+    pub fn raw_buffer(&self) -> UnsafeBuffer {
+        self.view()
+    }
+
+    #[inline]
     fn check_msg_length(&self, length: usize) -> Result<(), AgronaError> {
         if length > self.max_msg_length {
             return Err(AgronaError::InvalidArgument(format!(
@@ -725,8 +769,8 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
         let required_capacity = BitUtil::align_usize(record_length, RecordDescriptor::ALIGNMENT);
         let ptr = self.buffer.raw_ptr();
 
-        let mut head = unsafe { load_i64(ptr, self.head_cache_position_index, Ordering::SeqCst) };
-        let mut tail = unsafe { load_i64(ptr, self.tail_position_index, Ordering::SeqCst) };
+        let mut head = unsafe { load_i64(ptr, self.head_cache_position_index, Ordering::Acquire) };
+        let mut tail = unsafe { load_i64(ptr, self.tail_position_index, Ordering::Acquire) };
 
         let write_index;
         let mut padding;
@@ -735,7 +779,7 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
         loop {
             let available_capacity = self.capacity as i64 - (tail - head);
             if (required_capacity as i64) > available_capacity {
-                head = unsafe { load_i64(ptr, self.head_position_index, Ordering::SeqCst) };
+                head = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
                 if (required_capacity as i64) > (self.capacity as i64 - (tail - head)) {
                     return INSUFFICIENT_CAPACITY;
                 }
@@ -753,7 +797,7 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
                 let mut head_index = (head as usize) & mask;
                 let mut failed = false;
                 if required_capacity > head_index {
-                    head = unsafe { load_i64(ptr, self.head_position_index, Ordering::SeqCst) };
+                    head = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
                     head_index = (head as usize) & mask;
                     if required_capacity > head_index {
                         failed = true;
@@ -766,7 +810,7 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
                 padding = to_buffer_end_length;
                 new_tail += padding as i64;
                 let witness =
-                    unsafe { cas_i64_seqcst(ptr, self.tail_position_index, tail, new_tail) };
+                    unsafe { cas_i64_acqrel(ptr, self.tail_position_index, tail, new_tail) };
                 if witness == tail {
                     write_index = if failed {
                         INSUFFICIENT_CAPACITY
@@ -779,7 +823,7 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
                 continue;
             }
 
-            let witness = unsafe { cas_i64_seqcst(ptr, self.tail_position_index, tail, new_tail) };
+            let witness = unsafe { cas_i64_acqrel(ptr, self.tail_position_index, tail, new_tail) };
             if witness == tail {
                 write_index = candidate_write_index as isize;
                 break;
@@ -834,14 +878,11 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
     }
 
     fn scan_back_to_confirm_still_zeroed(&self, from_index: usize, limit_index: usize) -> bool {
+        let ptr = self.buffer.raw_ptr();
         let mut i = from_index;
         loop {
             i -= RecordDescriptor::ALIGNMENT;
-            if self
-                .buffer
-                .get_i32_volatile(RecordDescriptor::length_offset(i))
-                != 0
-            {
+            if unsafe { load_i32(ptr, RecordDescriptor::length_offset(i), Ordering::Acquire) } != 0 {
                 return false;
             }
             if i <= limit_index {
@@ -1040,7 +1081,7 @@ impl<B: AtomicBuffer> RingBuffer for ManyToOneRingBuffer<B> {
         while guard.bytes_read < max_block_length && messages_read < message_count_limit {
             let record_index = head_index + guard.bytes_read;
             let record_length =
-                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::SeqCst) };
+                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::Acquire) };
             if record_length <= 0 {
                 break;
             }
@@ -1111,7 +1152,7 @@ impl<B: AtomicBuffer> RingBuffer for ManyToOneRingBuffer<B> {
         while guard.bytes_read < max_block_length && messages_read < message_count_limit {
             let record_index = guard.head_index + guard.bytes_read;
             let record_length =
-                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::SeqCst) };
+                unsafe { load_i32(ptr, RecordDescriptor::length_offset(record_index), Ordering::Acquire) };
             if record_length <= 0 {
                 break;
             }
@@ -1164,8 +1205,9 @@ impl<B: AtomicBuffer> RingBuffer for ManyToOneRingBuffer<B> {
     }
 
     fn unblock(&self) -> bool {
-        let head = self.buffer.get_i64_volatile(self.head_position_index);
-        let tail = self.buffer.get_i64_volatile(self.tail_position_index);
+        let ptr = self.buffer.raw_ptr();
+        let head = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
+        let tail = unsafe { load_i64(ptr, self.tail_position_index, Ordering::Acquire) };
         if head == tail {
             return false;
         }
@@ -1174,16 +1216,23 @@ impl<B: AtomicBuffer> RingBuffer for ManyToOneRingBuffer<B> {
         let consumer_index = (head as usize) & mask;
         let producer_index = (tail as usize) & mask;
 
-        let length = self
-            .buffer
-            .get_i32_volatile(RecordDescriptor::length_offset(consumer_index));
+        let length =
+            unsafe { load_i32(ptr, RecordDescriptor::length_offset(consumer_index), Ordering::Acquire) };
         if length < 0 {
-            self.buffer.put_i32_opaque(
-                RecordDescriptor::type_offset(consumer_index),
-                PADDING_MSG_TYPE_ID,
-            );
-            self.buffer
-                .put_i32_release(RecordDescriptor::length_offset(consumer_index), -length);
+            unsafe {
+                store_i32(
+                    ptr,
+                    RecordDescriptor::type_offset(consumer_index),
+                    PADDING_MSG_TYPE_ID,
+                    Ordering::Relaxed,
+                );
+                store_i32(
+                    ptr,
+                    RecordDescriptor::length_offset(consumer_index),
+                    -length,
+                    Ordering::Release,
+                );
+            }
             return true;
         }
 
@@ -1195,21 +1244,25 @@ impl<B: AtomicBuffer> RingBuffer for ManyToOneRingBuffer<B> {
             };
             let mut i = consumer_index + RecordDescriptor::ALIGNMENT;
             while i < limit {
-                if self
-                    .buffer
-                    .get_i32_volatile(RecordDescriptor::length_offset(i))
+                if unsafe { load_i32(ptr, RecordDescriptor::length_offset(i), Ordering::Acquire) }
                     != 0
                 {
                     if self.scan_back_to_confirm_still_zeroed(i, consumer_index) {
                         let padding = (i - consumer_index) as i32;
-                        self.buffer.put_i32_opaque(
-                            RecordDescriptor::type_offset(consumer_index),
-                            PADDING_MSG_TYPE_ID,
-                        );
-                        self.buffer.put_i32_release(
-                            RecordDescriptor::length_offset(consumer_index),
-                            padding,
-                        );
+                        unsafe {
+                            store_i32(
+                                ptr,
+                                RecordDescriptor::type_offset(consumer_index),
+                                PADDING_MSG_TYPE_ID,
+                                Ordering::Relaxed,
+                            );
+                            store_i32(
+                                ptr,
+                                RecordDescriptor::length_offset(consumer_index),
+                                padding,
+                                Ordering::Release,
+                            );
+                        }
                         return true;
                     }
                     break;
@@ -1223,37 +1276,36 @@ impl<B: AtomicBuffer> RingBuffer for ManyToOneRingBuffer<B> {
 
     #[inline]
     fn next_correlation_id(&self) -> i64 {
-        self.buffer
-            .get_and_add_i64(self.correlation_id_counter_index, 1)
+        unsafe { fetch_add_i64(self.buffer.raw_ptr(), self.correlation_id_counter_index, 1, Ordering::AcqRel) }
     }
 
     #[inline]
     fn set_consumer_heartbeat_time(&self, time: i64) {
-        self.buffer
-            .put_i64_release(self.consumer_heartbeat_index, time);
+        unsafe { store_i64(self.buffer.raw_ptr(), self.consumer_heartbeat_index, time, Ordering::Release) };
     }
 
     #[inline]
     fn consumer_heartbeat_time(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.consumer_heartbeat_index)
+        unsafe { load_i64(self.buffer.raw_ptr(), self.consumer_heartbeat_index, Ordering::Acquire) }
     }
 
     #[inline]
     fn producer_position(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.tail_position_index)
+        unsafe { load_i64(self.buffer.raw_ptr(), self.tail_position_index, Ordering::Acquire) }
     }
 
     #[inline]
     fn consumer_position(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.head_position_index)
+        unsafe { load_i64(self.buffer.raw_ptr(), self.head_position_index, Ordering::Acquire) }
     }
 
     #[inline]
     fn size(&self) -> usize {
-        let mut head_before = self.buffer.get_i64_volatile(self.head_position_index);
+        let ptr = self.buffer.raw_ptr();
+        let mut head_before = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
         loop {
-            let tail = self.buffer.get_i64_volatile(self.tail_position_index);
-            let head_after = self.buffer.get_i64_volatile(self.head_position_index);
+            let tail = unsafe { load_i64(ptr, self.tail_position_index, Ordering::Acquire) };
+            let head_after = unsafe { load_i64(ptr, self.head_position_index, Ordering::Acquire) };
             if head_before == head_after {
                 return ((tail - head_after).max(0) as usize).min(self.capacity);
             }

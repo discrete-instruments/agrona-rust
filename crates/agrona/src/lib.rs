@@ -32,7 +32,7 @@ pub mod mark_file;
 pub mod sbe;
 pub mod semantic_version;
 pub mod strings;
-pub mod sys;
+pub(crate) mod sys;
 pub mod system_util;
 pub mod verify;
 

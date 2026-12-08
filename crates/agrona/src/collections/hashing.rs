@@ -16,26 +16,32 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.state;
+        const PRIME: u64 = 0x517c_c1b7_2722_0a95;
         let len = bytes.len();
+        let mut h = (self.state ^ (len as u64)).rotate_left(5).wrapping_mul(PRIME);
         let ptr = bytes.as_ptr();
         let mut i = 0usize;
         while i + 8 <= len {
             // SAFETY: `i + 8 <= len`.
             let k = u64::from_le(unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u64) });
-            h = (h ^ k).wrapping_mul(0x517c_c1b7_2722_0a95);
+            h = (h ^ k).rotate_left(17).wrapping_mul(PRIME);
             i += 8;
         }
         if i + 4 <= len {
             // SAFETY: `i + 4 <= len`.
             let k = u32::from_le(unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u32) }) as u64;
-            h = (h ^ k).wrapping_mul(0x517c_c1b7_2722_0a95);
+            h = (h ^ k).rotate_left(13).wrapping_mul(PRIME);
             i += 4;
         }
-        while i < len {
+        if i + 2 <= len {
+            // SAFETY: `i + 2 <= len`.
+            let k = u16::from_le(unsafe { core::ptr::read_unaligned(ptr.add(i) as *const u16) }) as u64;
+            h = (h ^ k).rotate_left(9).wrapping_mul(PRIME);
+            i += 2;
+        }
+        if i < len {
             // SAFETY: `i < len`.
-            h = (h ^ unsafe { *ptr.add(i) } as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-            i += 1;
+            h = (h ^ unsafe { *ptr.add(i) } as u64).rotate_left(5).wrapping_mul(PRIME);
         }
         self.state = h;
     }
@@ -57,7 +63,7 @@ impl Hasher for FastHasher {
 
     #[inline]
     fn write_u64(&mut self, i: u64) {
-        self.state = (self.state ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+        self.state = (self.state ^ i).rotate_left(17).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
 
     #[inline]
@@ -146,10 +152,28 @@ impl Hashing {
     }
 
     #[inline]
-    pub fn hash_object_masked<T: Hash + ?Sized>(value: &T, mask: usize) -> usize {
+    pub fn hash_object<T: Hash + ?Sized>(value: &T) -> i32 {
         let mut hasher = FastHasher::default();
         value.hash(&mut hasher);
-        Self::hash_i64_masked(hasher.finish() as i64, mask)
+        Self::hash_i64(hasher.finish() as i64)
+    }
+
+    #[inline]
+    pub fn hash_object_masked<T: Hash + ?Sized>(value: &T, mask: usize) -> usize {
+        (Self::hash_object(value) as usize) & mask
+    }
+
+    /// Computes both the primary masked table slot (`hash & mask`) and a non-zero 7-bit control
+    /// tag `H2 = ((hash >> 24) & 0x7F) | 0x80` (`0x80..=0xFF`, while `0x00` means empty).
+    #[inline]
+    pub fn hash_object_slot_and_tag<T: Hash + ?Sized>(value: &T, mask: usize) -> (usize, u8) {
+        let mut hasher = FastHasher::default();
+        value.hash(&mut hasher);
+        let mixed = hasher.finish().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h64 = mixed ^ (mixed >> 30);
+        let slot = (h64 as usize) & mask;
+        let tag = (((h64 >> 56) as u8) & 0x7F) | 0x80;
+        (slot, tag)
     }
 
     #[inline]

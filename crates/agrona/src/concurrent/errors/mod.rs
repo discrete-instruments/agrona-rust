@@ -1,14 +1,57 @@
+use core::convert::Infallible;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
 use std::io::{self, Write};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use crate::bit_util::{BitUtil, SIZE_OF_INT, SIZE_OF_LONG};
 use crate::buffer::{AtomicBuffer, UnsafeBuffer};
 use crate::concurrent::clocks::{EpochClock, SystemEpochClock};
-use crate::error::{AgronaError, ErrorHandler};
+use crate::error::{AgronaError, Closeable, ErrorHandler};
+
+const MAX_CAUSE_DEPTH: usize = 32;
+
+/// Character encoding hint for [`DistinctErrorLog`] payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ErrorCharset {
+    #[default]
+    Utf8,
+    Ascii,
+}
+
+/// Callback consumer matching `org.agrona.concurrent.errors.ErrorConsumer`.
+pub trait ErrorConsumer {
+    fn accept(
+        &mut self,
+        observation_count: i32,
+        first_observation_timestamp: i64,
+        last_observation_timestamp: i64,
+        encoded_error: &str,
+    );
+}
+
+impl<F> ErrorConsumer for F
+where
+    F: FnMut(i32, i64, i64, &str),
+{
+    #[inline]
+    fn accept(
+        &mut self,
+        observation_count: i32,
+        first_observation_timestamp: i64,
+        last_observation_timestamp: i64,
+        encoded_error: &str,
+    ) {
+        self(
+            observation_count,
+            first_observation_timestamp,
+            last_observation_timestamp,
+            encoded_error,
+        );
+    }
+}
 
 /// Deduplication key chain representing an error and its causal chain.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -29,13 +72,22 @@ impl ErrorKey {
         }
     }
 
-    pub fn from_error(err: &dyn Error) -> Self {
+    fn from_error_depth(err: &dyn Error, depth: usize) -> Self {
         Self {
             type_name: Cow::Borrowed(std::any::type_name_of_val(err)),
             message: Cow::Owned(err.to_string()),
             location: None,
-            cause: err.source().map(|s| Box::new(Self::from_error(s))),
+            cause: if depth < MAX_CAUSE_DEPTH {
+                err.source()
+                    .map(|s| Box::new(Self::from_error_depth(s, depth + 1)))
+            } else {
+                None
+            },
         }
+    }
+
+    pub fn from_error(err: &dyn Error) -> Self {
+        Self::from_error_depth(err, 0)
     }
 
     #[track_caller]
@@ -45,7 +97,9 @@ impl ErrorKey {
             type_name: Cow::Borrowed(std::any::type_name_of_val(err)),
             message: Cow::Owned(err.to_string()),
             location: Some((Cow::Borrowed(loc.file()), loc.line())),
-            cause: err.source().map(|s| Box::new(Self::from_error(s))),
+            cause: err
+                .source()
+                .map(|s| Box::new(Self::from_error_depth(s, 1))),
         }
     }
 }
@@ -61,7 +115,8 @@ struct LogState {
 pub struct DistinctErrorLog<B: AtomicBuffer = UnsafeBuffer, C: EpochClock = SystemEpochClock> {
     buffer: B,
     clock: C,
-    state: Mutex<LogState>,
+    charset: ErrorCharset,
+    state: RwLock<LogState>,
 }
 
 impl<B: AtomicBuffer> DistinctErrorLog<B, SystemEpochClock> {
@@ -80,11 +135,21 @@ impl<B: AtomicBuffer, C: EpochClock> DistinctErrorLog<B, C> {
     pub const RECORD_ALIGNMENT: usize = SIZE_OF_LONG; // 8
 
     pub fn with_clock(buffer: B, clock: C) -> Result<Self, AgronaError> {
+        Self::with_clock_and_charset(buffer, clock, ErrorCharset::Utf8)
+    }
+
+    pub fn with_clock_and_charset(
+        buffer: B,
+        clock: C,
+        charset: ErrorCharset,
+    ) -> Result<Self, AgronaError> {
         buffer.verify_alignment()?;
+        buffer.assert_writable();
         Ok(Self {
             buffer,
             clock,
-            state: Mutex::new(LogState {
+            charset,
+            state: RwLock::new(LogState {
                 next_offset: 0,
                 observations: HashMap::new(),
                 message_offsets: HashMap::new(),
@@ -95,6 +160,11 @@ impl<B: AtomicBuffer, C: EpochClock> DistinctErrorLog<B, C> {
     #[inline]
     pub fn buffer(&self) -> &B {
         &self.buffer
+    }
+
+    #[inline]
+    pub fn charset(&self) -> ErrorCharset {
+        self.charset
     }
 
     #[inline]
@@ -111,58 +181,70 @@ impl<B: AtomicBuffer, C: EpochClock> DistinctErrorLog<B, C> {
     pub fn record(&self, err: &dyn Error) -> bool {
         let key = ErrorKey::from_error_with_caller(err);
         let timestamp_ms = self.clock.time();
-        let offset = {
-            let mut state = self.state.lock().expect("poisoned DistinctErrorLog");
+        {
+            let state = self.state.read().expect("poisoned DistinctErrorLog");
             if let Some(&off) = state.observations.get(&key) {
-                off
-            } else {
-                let mut encoded = String::new();
-                Self::format_error_chain(err, &mut encoded);
-                match self.new_observation(&mut state, timestamp_ms, key, encoded.as_bytes()) {
-                    Some(off) => off,
-                    None => return false,
-                }
+                drop(state);
+                self.record_observation_metrics(off, timestamp_ms);
+                return true;
             }
-        };
-        self.record_observation_metrics(offset, timestamp_ms);
-        true
+        }
+
+        let mut encoded = String::new();
+        Self::format_error_chain(err, &mut encoded);
+        let mut state = self.state.write().expect("poisoned DistinctErrorLog");
+        if let Some(&off) = state.observations.get(&key) {
+            drop(state);
+            self.record_observation_metrics(off, timestamp_ms);
+            return true;
+        }
+        self.new_observation(&mut state, timestamp_ms, key, encoded.as_bytes())
+            .is_some()
     }
 
     /// Records an arbitrary UTF-8 error message using the message text itself as the dedup key.
     pub fn record_message(&self, message: &str) -> bool {
         let timestamp_ms = self.clock.time();
-        let offset = {
-            let mut state = self.state.lock().expect("poisoned DistinctErrorLog");
+        {
+            let state = self.state.read().expect("poisoned DistinctErrorLog");
             if let Some(&off) = state.message_offsets.get(message) {
-                off
-            } else {
-                let key = ErrorKey::from_message(message.to_owned());
-                match self.new_observation(&mut state, timestamp_ms, key, message.as_bytes()) {
-                    Some(off) => off,
-                    None => return false,
-                }
+                drop(state);
+                self.record_observation_metrics(off, timestamp_ms);
+                return true;
             }
-        };
-        self.record_observation_metrics(offset, timestamp_ms);
-        true
+        }
+
+        let mut state = self.state.write().expect("poisoned DistinctErrorLog");
+        if let Some(&off) = state.message_offsets.get(message) {
+            drop(state);
+            self.record_observation_metrics(off, timestamp_ms);
+            return true;
+        }
+        let key = ErrorKey::from_message(message.to_owned());
+        self.new_observation(&mut state, timestamp_ms, key, message.as_bytes())
+            .is_some()
     }
 
     /// Records an error with an explicit deduplication `key` and encoded UTF-8 payload.
     pub fn record_with_key(&self, key: ErrorKey, encoded_utf8: &str) -> bool {
         let timestamp_ms = self.clock.time();
-        let offset = {
-            let mut state = self.state.lock().expect("poisoned DistinctErrorLog");
+        {
+            let state = self.state.read().expect("poisoned DistinctErrorLog");
             if let Some(&off) = state.observations.get(&key) {
-                off
-            } else {
-                match self.new_observation(&mut state, timestamp_ms, key, encoded_utf8.as_bytes()) {
-                    Some(off) => off,
-                    None => return false,
-                }
+                drop(state);
+                self.record_observation_metrics(off, timestamp_ms);
+                return true;
             }
-        };
-        self.record_observation_metrics(offset, timestamp_ms);
-        true
+        }
+
+        let mut state = self.state.write().expect("poisoned DistinctErrorLog");
+        if let Some(&off) = state.observations.get(&key) {
+            drop(state);
+            self.record_observation_metrics(off, timestamp_ms);
+            return true;
+        }
+        self.new_observation(&mut state, timestamp_ms, key, encoded_utf8.as_bytes())
+            .is_some()
     }
 
     fn new_observation(
@@ -188,12 +270,22 @@ impl<B: AtomicBuffer, C: EpochClock> DistinctErrorLog<B, C> {
             return None;
         }
 
+        // Initialize payload, timestamps, and count = 1 BEFORE publishing `LENGTH_OFFSET` via Release.
         self.buffer
             .put_bytes_at(offset + Self::ENCODED_ERROR_OFFSET, encoded);
         self.buffer
             .put_i64_opaque(offset + Self::FIRST_OBSERVATION_TIMESTAMP_OFFSET, timestamp_ms);
+        self.buffer
+            .put_i64_opaque(offset + Self::LAST_OBSERVATION_TIMESTAMP_OFFSET, timestamp_ms);
+        self.buffer
+            .put_i32_opaque(offset + Self::OBSERVATION_COUNT_OFFSET, 1);
+
         state.next_offset = aligned_end;
-        if key.type_name.is_empty() && key.location.is_none() && key.cause.is_none() {
+        if key.type_name.is_empty()
+            && key.location.is_none()
+            && key.cause.is_none()
+            && key.message.as_bytes() == encoded
+        {
             state
                 .message_offsets
                 .insert(key.message.as_ref().to_owned(), offset);
@@ -209,9 +301,15 @@ impl<B: AtomicBuffer, C: EpochClock> DistinctErrorLog<B, C> {
         use core::fmt::Write;
         let _ = writeln!(out, "{}: {err}", std::any::type_name_of_val(err));
         let mut src = err.source();
+        let mut depth = 0usize;
         while let Some(cause) = src {
+            if depth >= MAX_CAUSE_DEPTH {
+                let _ = writeln!(out, "... cause chain truncated at depth {MAX_CAUSE_DEPTH}");
+                break;
+            }
             let _ = writeln!(out, "Caused by: {}: {cause}", std::any::type_name_of_val(cause));
             src = cause.source();
+            depth += 1;
         }
     }
 }
@@ -226,9 +324,8 @@ impl ErrorLogReader {
         buffer.capacity() >= 4 && buffer.get_i32_volatile(0) > 0
     }
 
-    /// Reads entries with `last_observation_timestamp >= since_timestamp`.
-    ///
-    /// Callback receives `(observation_count, first_observation_timestamp, last_observation_timestamp, encoded_error)`.
+    /// Reads entries with `last_observation_timestamp >= since_timestamp`, zero-copy borrowing
+    /// immutable UTF-8 error text directly from `buffer`.
     pub fn read<B: AtomicBuffer, F>(
         buffer: &B,
         since_timestamp: i64,
@@ -240,8 +337,7 @@ impl ErrorLogReader {
         let mut entries = 0usize;
         let mut offset = 0usize;
         let cap = buffer.capacity();
-        let mut stack_buf = [0u8; 512];
-        let mut heap_buf = Vec::new();
+        let slice = buffer.as_slice();
 
         while offset + DistinctErrorLog::<B>::ENCODED_ERROR_OFFSET <= cap {
             let raw_len = buffer.get_i32_volatile(offset + DistinctErrorLog::<B>::LENGTH_OFFSET);
@@ -259,23 +355,13 @@ impl ErrorLogReader {
             if last_ts >= since_timestamp {
                 entries += 1;
                 let count = buffer
-                    .get_i32_opaque(offset + DistinctErrorLog::<B>::OBSERVATION_COUNT_OFFSET);
+                    .get_i32_volatile(offset + DistinctErrorLog::<B>::OBSERVATION_COUNT_OFFSET);
                 let first_ts = buffer.get_i64_opaque(
                     offset + DistinctErrorLog::<B>::FIRST_OBSERVATION_TIMESTAMP_OFFSET,
                 );
-                let text_len = length - DistinctErrorLog::<B>::ENCODED_ERROR_OFFSET;
-                let bytes: &[u8] = if text_len <= stack_buf.len() {
-                    let slice = &mut stack_buf[..text_len];
-                    buffer.get_bytes_at(offset + DistinctErrorLog::<B>::ENCODED_ERROR_OFFSET, slice);
-                    slice
-                } else {
-                    heap_buf.resize(text_len, 0);
-                    buffer.get_bytes_at(
-                        offset + DistinctErrorLog::<B>::ENCODED_ERROR_OFFSET,
-                        &mut heap_buf,
-                    );
-                    &heap_buf
-                };
+                let start = offset + DistinctErrorLog::<B>::ENCODED_ERROR_OFFSET;
+                let end = offset + length;
+                let bytes = &slice[start..end];
                 match core::str::from_utf8(bytes) {
                     Ok(text) => consumer(count, first_ts, last_ts, text),
                     Err(_) => {
@@ -289,6 +375,18 @@ impl ErrorLogReader {
         }
 
         entries
+    }
+
+    /// Reads entries using an [`ErrorConsumer`] implementation.
+    #[inline]
+    pub fn read_with_consumer<B: AtomicBuffer, C: ErrorConsumer>(
+        buffer: &B,
+        since_timestamp: i64,
+        mut consumer: C,
+    ) -> usize {
+        Self::read(buffer, since_timestamp, |count, first_ts, last_ts, text| {
+            consumer.accept(count, first_ts, last_ts, text);
+        })
     }
 }
 
@@ -323,12 +421,27 @@ impl<B: AtomicBuffer, C: EpochClock> LoggingErrorHandler<B, C> {
 
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.is_closed.load(Ordering::SeqCst)
+        self.is_closed.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn close(&self) {
-        self.is_closed.store(true, Ordering::SeqCst);
+        self.is_closed.store(true, Ordering::Release);
+    }
+}
+
+impl<B: AtomicBuffer, C: EpochClock> Closeable for LoggingErrorHandler<B, C> {
+    type Error = Infallible;
+
+    fn close(&mut self) -> Result<(), Self::Error> {
+        LoggingErrorHandler::close(self);
+        Ok(())
+    }
+}
+
+impl<B: AtomicBuffer, C: EpochClock> Drop for LoggingErrorHandler<B, C> {
+    fn drop(&mut self) {
+        LoggingErrorHandler::close(self);
     }
 }
 

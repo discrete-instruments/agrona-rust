@@ -3,13 +3,17 @@ use core::time::Duration;
 use std::io::{self, Write};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+struct BarrierState {
+    wait_done: bool,
+    close_done: bool,
+    handler: Option<Box<dyn FnOnce() + Send>>,
+}
+
 struct BarrierInner {
     signaled: AtomicBool,
-    wait_done: Mutex<bool>,
+    state: Mutex<BarrierState>,
     wait_cv: Condvar,
-    close_done: Mutex<bool>,
     close_cv: Condvar,
-    handler: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 static BARRIERS: OnceLock<Mutex<Vec<Arc<BarrierInner>>>> = OnceLock::new();
@@ -39,11 +43,13 @@ impl ShutdownSignalBarrier {
     fn create(handler: Option<Box<dyn FnOnce() + Send>>) -> Self {
         let inner = Arc::new(BarrierInner {
             signaled: AtomicBool::new(false),
-            wait_done: Mutex::new(false),
+            state: Mutex::new(BarrierState {
+                wait_done: false,
+                close_done: false,
+                handler,
+            }),
             wait_cv: Condvar::new(),
-            close_done: Mutex::new(false),
             close_cv: Condvar::new(),
-            handler: Mutex::new(handler),
         });
         let mut reg = registry().lock().expect("poisoned barrier registry");
         reg.push(Arc::clone(&inner));
@@ -65,12 +71,13 @@ impl ShutdownSignalBarrier {
                 let mut reg = registry().lock().expect("poisoned barrier registry");
                 reg.retain(|b| !Arc::ptr_eq(b, inner));
             }
-            {
-                let mut done = inner.wait_done.lock().expect("poisoned wait_done");
-                *done = true;
+            let cb = {
+                let mut st = inner.state.lock().expect("poisoned barrier state");
+                st.wait_done = true;
                 inner.wait_cv.notify_all();
-            }
-            if let Some(cb) = inner.handler.lock().expect("poisoned handler").take() {
+                st.handler.take()
+            };
+            if let Some(cb) = cb {
                 cb();
             }
         }
@@ -107,9 +114,9 @@ impl ShutdownSignalBarrier {
 
     /// Blocks until [`Self::signal`] or [`Self::signal_all`] is called.
     pub fn await_signal(&self) {
-        let mut done = self.inner.wait_done.lock().expect("poisoned wait_done");
-        while !*done {
-            done = self.inner.wait_cv.wait(done).expect("poisoned wait_cv");
+        let mut st = self.inner.state.lock().expect("poisoned barrier state");
+        while !st.wait_done {
+            st = self.inner.wait_cv.wait(st).expect("poisoned wait_cv");
         }
     }
 
@@ -119,17 +126,17 @@ impl ShutdownSignalBarrier {
             .inner
             .wait_cv
             .wait_timeout_while(
-                self.inner.wait_done.lock().expect("poisoned wait_done"),
+                self.inner.state.lock().expect("poisoned barrier state"),
                 timeout,
-                |done| !*done,
+                |st| !st.wait_done,
             )
             .expect("poisoned wait_cv");
-        *guard
+        guard.wait_done
     }
 
     #[inline]
     pub fn is_signaled(&self) -> bool {
-        self.inner.signaled.load(Ordering::SeqCst)
+        self.inner.signaled.load(Ordering::Acquire)
     }
 
     /// Signals this barrier and marks it closed (waking [`Self::await_termination`]).
@@ -137,8 +144,8 @@ impl ShutdownSignalBarrier {
         struct CloseGuard<'a>(&'a BarrierInner);
         impl Drop for CloseGuard<'_> {
             fn drop(&mut self) {
-                let mut closed = self.0.close_done.lock().expect("poisoned close_done");
-                *closed = true;
+                let mut st = self.0.state.lock().expect("poisoned barrier state");
+                st.close_done = true;
                 self.0.close_cv.notify_all();
             }
         }
@@ -158,12 +165,12 @@ impl ShutdownSignalBarrier {
             let (guard, _) = b
                 .close_cv
                 .wait_timeout_while(
-                    b.close_done.lock().expect("poisoned close_done"),
+                    b.state.lock().expect("poisoned barrier state"),
                     timeout,
-                    |closed| !*closed,
+                    |st| !st.close_done,
                 )
                 .expect("poisoned close_cv");
-            if *guard {
+            if guard.close_done {
                 completed += 1;
             } else {
                 let _ = writeln!(
@@ -175,12 +182,12 @@ impl ShutdownSignalBarrier {
         }
     }
 
-    /// Installs async-signal-safe POSIX `SIGINT`/`SIGTERM` hooks using a self-pipe that triggers
-    /// [`Self::signal_all`] when a signal arrives.
+    /// Installs async-signal-safe POSIX `SIGINT`/`SIGTERM` hooks using a non-blocking self-pipe
+    /// that triggers [`Self::signal_all`] when a signal arrives.
     pub fn install_os_signal_hooks() -> io::Result<()> {
         #[cfg(unix)]
         {
-            static HOOKS_INSTALLED: OnceLock<()> = OnceLock::new();
+            static HOOK_INIT: Mutex<bool> = Mutex::new(false);
             static SIGNAL_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
             extern "C" fn os_signal_handler(_sig: i32) {
@@ -188,16 +195,19 @@ impl ShutdownSignalBarrier {
                 if fd >= 0 {
                     let byte: u8 = 1;
                     unsafe {
+                        let saved = crate::sys::unix::last_errno();
                         let _ = crate::sys::unix::write(
                             fd,
                             &byte as *const u8 as *const core::ffi::c_void,
                             1,
                         );
+                        crate::sys::unix::set_errno(saved);
                     }
                 }
             }
 
-            if HOOKS_INSTALLED.get().is_some() {
+            let mut initialized = HOOK_INIT.lock().expect("poisoned ShutdownSignalBarrier init");
+            if *initialized {
                 return Ok(());
             }
 
@@ -207,36 +217,76 @@ impl ShutdownSignalBarrier {
             }
             let read_fd = fds[0];
             let write_fd = fds[1];
+
+            // Make write end non-blocking so a flooded signal queue cannot deadlock the signal handler.
+            let flags = unsafe { crate::sys::unix::fcntl(write_fd, crate::sys::unix::F_GETFL, 0) };
+            if flags >= 0 {
+                let _ = unsafe {
+                    crate::sys::unix::fcntl(
+                        write_fd,
+                        crate::sys::unix::F_SETFL,
+                        flags | crate::sys::unix::O_NONBLOCK,
+                    )
+                };
+            }
+
             SIGNAL_WRITE_FD.store(write_fd, Ordering::Release);
 
-            std::thread::Builder::new()
+            if let Err(err) = std::thread::Builder::new()
                 .name("ShutdownSignalBarrier".to_string())
                 .spawn(move || {
-                    let mut buf = [0u8; 1];
+                    let mut buf = [0u8; 64];
                     loop {
                         let n = unsafe {
                             crate::sys::unix::read(
                                 read_fd,
                                 buf.as_mut_ptr() as *mut core::ffi::c_void,
-                                1,
+                                buf.len(),
                             )
                         };
                         if n > 0 {
                             let _ = std::panic::catch_unwind(ShutdownSignalBarrier::signal_all);
-                        } else if n == 0 {
+                        } else if n == 0
+                            || unsafe { crate::sys::unix::last_errno() } != crate::sys::unix::EINTR
+                        {
                             break;
                         }
                     }
                     unsafe {
                         let _ = crate::sys::unix::close(read_fd);
                     }
-                })?;
+                })
+            {
+                SIGNAL_WRITE_FD.store(-1, Ordering::Release);
+                unsafe {
+                    let _ = crate::sys::unix::close(read_fd);
+                    let _ = crate::sys::unix::close(write_fd);
+                }
+                return Err(err);
+            }
 
+            #[cfg(any(target_vendor = "apple", target_os = "linux"))]
+            unsafe {
+                let mut sa: crate::sys::unix::SigAction = core::mem::zeroed();
+                sa.sa_handler = os_signal_handler as usize;
+                sa.sa_flags = crate::sys::unix::SA_RESTART;
+                let _ = crate::sys::unix::sigaction(
+                    crate::sys::unix::SIGINT,
+                    &sa,
+                    core::ptr::null_mut(),
+                );
+                let _ = crate::sys::unix::sigaction(
+                    crate::sys::unix::SIGTERM,
+                    &sa,
+                    core::ptr::null_mut(),
+                );
+            }
+            #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
             unsafe {
                 let _ = crate::sys::unix::signal(crate::sys::unix::SIGINT, os_signal_handler);
                 let _ = crate::sys::unix::signal(crate::sys::unix::SIGTERM, os_signal_handler);
             }
-            let _ = HOOKS_INSTALLED.set(());
+            *initialized = true;
             Ok(())
         }
         #[cfg(not(unix))]

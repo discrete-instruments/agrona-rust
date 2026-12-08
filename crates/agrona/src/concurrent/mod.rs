@@ -10,6 +10,7 @@ pub mod shutdown_barrier;
 pub mod snowflake;
 pub mod status;
 
+use core::convert::Infallible;
 use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::error::Error;
@@ -17,12 +18,12 @@ use std::sync::Arc;
 
 use crate::buffer::UnsafeBuffer;
 use crate::concurrent::status::AtomicCounter;
-use crate::error::ErrorHandler;
+use crate::error::{Closeable, ErrorHandler};
 
 pub use affinity::ThreadAffinity;
 pub use agent::{
     Agent, AgentError, AgentId, AgentInvoker, AgentRunner, CompositeAgent, DynamicAgentStatus,
-    DynamicCompositeAgent,
+    DynamicCompositeAgent, DynamicCompositeAgentController,
 };
 pub use clocks::{
     CachedEpochClock, CachedNanoClock, EpochClock, EpochMicroClock, EpochNanoClock, FnClock,
@@ -178,6 +179,15 @@ impl ErrorHandler for CountedErrorHandler {
             self.error_counter.increment();
         }
         self.error_handler.on_error(err);
+    }
+}
+
+impl Closeable for CountedErrorHandler {
+    type Error = Infallible;
+
+    fn close(&mut self) -> Result<(), Self::Error> {
+        CountedErrorHandler::close(self);
+        Ok(())
     }
 }
 

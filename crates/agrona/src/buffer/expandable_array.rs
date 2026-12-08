@@ -1,6 +1,8 @@
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::ops::{Deref, DerefMut};
 
-use crate::buffer::{DirectBuffer, MutableDirectBuffer};
+use crate::buffer::{compare_slices_signed, DirectBuffer, MutableDirectBuffer};
 
 /// Heap-backed expandable buffer growing by 1.5× matching `org.agrona.ExpandableArrayBuffer`.
 #[derive(Debug, Clone)]
@@ -19,9 +21,19 @@ impl ExpandableArrayBuffer {
 
     #[inline]
     pub fn with_capacity(initial_capacity: usize) -> Self {
+        assert!(
+            initial_capacity <= Self::MAX_ARRAY_LENGTH,
+            "initial_capacity={initial_capacity} exceeds MAX_ARRAY_LENGTH={}",
+            Self::MAX_ARRAY_LENGTH
+        );
         Self {
             data: vec![0u8; initial_capacity],
         }
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        self.data
     }
 
     #[inline]
@@ -118,6 +130,62 @@ impl PartialOrd for ExpandableArrayBuffer {
 
 impl Ord for ExpandableArrayBuffer {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.compare_signed(other)
+        compare_slices_signed(&self.data, &other.data)
+    }
+}
+
+impl Hash for ExpandableArrayBuffer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.data.hash(state);
+    }
+}
+
+impl AsRef<[u8]> for ExpandableArrayBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl AsMut<[u8]> for ExpandableArrayBuffer {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
+impl Deref for ExpandableArrayBuffer {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl DerefMut for ExpandableArrayBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.data
+    }
+}
+
+impl From<Vec<u8>> for ExpandableArrayBuffer {
+    #[inline]
+    fn from(data: Vec<u8>) -> Self {
+        assert!(
+            data.len() <= Self::MAX_ARRAY_LENGTH,
+            "data length={} exceeds MAX_ARRAY_LENGTH={}",
+            data.len(),
+            Self::MAX_ARRAY_LENGTH
+        );
+        Self { data }
+    }
+}
+
+impl From<ExpandableArrayBuffer> for Vec<u8> {
+    #[inline]
+    fn from(buf: ExpandableArrayBuffer) -> Self {
+        buf.data
     }
 }

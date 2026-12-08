@@ -1,18 +1,27 @@
 use std::collections::HashMap;
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Instant;
 
 use agrona::buffer::{
-    AlignedBuffer, DirectBuffer, ExpandableArrayBuffer, ExpandableDirectByteBuffer,
-    MutableDirectBuffer,
+    AlignedBuffer, AsciiSequenceView, DirectBuffer, ExpandableArrayBuffer,
+    ExpandableDirectByteBuffer, MutableDirectBuffer,
 };
-use agrona::collections::{Int2IntHashMap, Int2ObjectHashMap, IntArrayList, Object2IntHashMap};
+use agrona::collections::{
+    Int2IntHashMap, Int2ObjectHashMap, IntArrayList, IntLruCache, Object2IntHashMap,
+    Object2ObjectHashMap, ObjectHashSet,
+};
+use agrona::concurrent::broadcast::{
+    BroadcastBufferDescriptor, BroadcastReceiver, BroadcastTransmitter, CopyBroadcastReceiver,
+};
 use agrona::concurrent::errors::DistinctErrorLog;
 use agrona::concurrent::queues::{
     ManyToManyConcurrentArrayQueue, ManyToOneConcurrentArrayQueue, OneToOneConcurrentArrayQueue,
 };
-use agrona::concurrent::ringbuffer::{OneToOneRingBuffer, RingBuffer, RingBufferDescriptor};
-use agrona::concurrent::status::CountersManager;
+use agrona::concurrent::ringbuffer::{
+    ManyToOneRingBuffer, OneToOneRingBuffer, RingBuffer, RingBufferDescriptor,
+};
+use agrona::concurrent::status::{AtomicCounter, CountersManager};
 use agrona::concurrent::{
     EpochClock, EpochNanoClock, NanoClock, OffsetEpochNanoClock, SystemEpochClock,
     SystemEpochNanoClock, SystemNanoClock,
@@ -361,5 +370,76 @@ fn main() {
     err_log.record_message("duplicate benchmark error message");
     bench("DistinctErrorLog::record_message(dup)", 30_000 * scale, || {
         black_box(err_log.record_message("duplicate benchmark error message"));
+    });
+
+    // 13-19. Phase 5 expanded benchmarks
+    let mut lru = IntLruCache::try_new(64, |k| Some(k * 3), |_| {}).unwrap();
+    for k in 0..64 {
+        lru.lookup(k);
+    }
+    let mut lru_k = 0i32;
+    bench("PrimLruCache::lookup(cap=64, 128 keys)", 50_000 * scale, || {
+        lru_k = (lru_k + 1) & 127;
+        black_box(lru.lookup(lru_k).copied());
+    });
+
+    let mut o2o = Object2ObjectHashMap::with_capacity(2048, 0.65).unwrap();
+    let mut oset = ObjectHashSet::with_capacity(2048, 0.65).unwrap();
+    for k in 0..1024u64 {
+        let s = format!("key-{k:04}");
+        o2o.put(s.clone(), k);
+        oset.add(s);
+    }
+    bench("Object2ObjectHashMap::get(&str, 1024)", 20_000 * scale, || {
+        let mut acc = 0u64;
+        for key in &lookup_keys {
+            acc = acc.wrapping_add(o2o.get(key.as_str()).copied().unwrap_or(0));
+        }
+        black_box(acc);
+    });
+    bench("ObjectHashSet::contains(&str, 1024)", 20_000 * scale, || {
+        let mut hits = 0usize;
+        for key in &lookup_keys {
+            hits += usize::from(oset.contains(key.as_str()));
+        }
+        black_box(hits);
+    });
+
+    let bc_buf = Arc::new(AlignedBuffer::new(
+        4096 + BroadcastBufferDescriptor::TRAILER_LENGTH,
+    ));
+    let bc_rx = BroadcastReceiver::new(Arc::clone(&bc_buf)).unwrap();
+    let mut bc_tx = BroadcastTransmitter::new(bc_buf).unwrap();
+    let mut copy_rx = CopyBroadcastReceiver::new(bc_rx);
+    bench("Broadcast::transmit+copy_receive(32B)", 50_000 * scale, || {
+        bc_tx.transmit(1, &msg).unwrap();
+        let mut n = 0usize;
+        copy_rx
+            .receive_fn(|_, _, _, len| n += len)
+            .unwrap();
+        black_box(n);
+    });
+
+    let counter = AtomicCounter::new(AlignedBuffer::new(128), 0).unwrap();
+    bench("AtomicCounter::increment", 100_000 * scale, || {
+        black_box(counter.increment());
+    });
+
+    let mpsc_rb = ManyToOneRingBuffer::new(AlignedBuffer::new(
+        4096 + RingBufferDescriptor::TRAILER_LENGTH,
+    ))
+    .unwrap();
+    bench("ManyToOneRingBuffer::write+read(32B)", 50_000 * scale, || {
+        mpsc_rb.write(1, &msg).unwrap();
+        let mut n = 0usize;
+        mpsc_rb.read_fn(|_, _, _, len| n += len, 1);
+        black_box(n);
+    });
+
+    let mut view_a = AsciiSequenceView::empty();
+    let view_b = AsciiSequenceView::new(&aligned_128, 0, cupcake.len());
+    bench("AsciiSequenceView::wrap+eq", 50_000 * scale, || {
+        view_a.wrap(&aligned_128, 0, cupcake.len());
+        black_box(view_a == view_b);
     });
 }

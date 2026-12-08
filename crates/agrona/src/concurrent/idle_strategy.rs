@@ -1,3 +1,4 @@
+use core::fmt;
 use core::time::Duration;
 use std::thread;
 
@@ -357,6 +358,7 @@ impl IdleStrategy for BackoffIdleStrategy {
 
 /// Externally controlled idle strategy backed by a [`StatusIndicatorReader`]
 /// (`alias = "controllable"`).
+#[derive(Debug)]
 pub struct ControllableIdleStrategy<S: StatusIndicatorReader> {
     status_indicator: S,
 }
@@ -402,5 +404,28 @@ impl<S: StatusIndicatorReader> IdleStrategy for ControllableIdleStrategy<S> {
     #[inline]
     fn alias(&self) -> &'static str {
         Self::ALIAS
+    }
+}
+
+macro_rules! impl_display_alias {
+    ($ty:ty) => {
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.alias())
+            }
+        }
+    };
+}
+
+impl_display_alias!(NoOpIdleStrategy);
+impl_display_alias!(BusySpinIdleStrategy);
+impl_display_alias!(YieldingIdleStrategy);
+impl_display_alias!(SleepingIdleStrategy);
+impl_display_alias!(SleepingMillisIdleStrategy);
+impl_display_alias!(BackoffIdleStrategy);
+
+impl<S: StatusIndicatorReader> fmt::Display for ControllableIdleStrategy<S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.alias())
     }
 }

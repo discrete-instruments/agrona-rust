@@ -1,5 +1,3 @@
-use core::fmt::Write as _;
-
 use crate::buffer::{check_bounds, DirectBuffer};
 
 const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
@@ -21,6 +19,7 @@ impl PrintBufferUtil {
     }
 
     pub fn hex_dump_range(buffer: &dyn DirectBuffer, from_index: usize, length: usize) -> String {
+        check_bounds(from_index, length, buffer.capacity());
         if length == 0 {
             return String::new();
         }
@@ -34,6 +33,7 @@ impl PrintBufferUtil {
     }
 
     pub fn hex_dump_bytes_range(bytes: &[u8], from_index: usize, length: usize) -> String {
+        check_bounds(from_index, length, bytes.len());
         if length == 0 {
             return String::new();
         }
@@ -52,16 +52,20 @@ impl PrintBufferUtil {
         from_index: usize,
         length: usize,
     ) {
+        check_bounds(from_index, length, buffer.capacity());
         if length == 0 {
             return;
         }
-        check_bounds(from_index, length, buffer.capacity());
-        builder.reserve(length * 2);
-        for i in from_index..from_index + length {
-            let b = buffer.get_u8(i);
-            builder.push(HEX_CHARS[(b >> 4) as usize] as char);
-            builder.push(HEX_CHARS[(b & 0x0F) as usize] as char);
-        }
+        Self::append_hex_dump_bytes_range(
+            builder,
+            &buffer.as_slice()[from_index..from_index + length],
+            0,
+            length,
+        );
+    }
+
+    pub fn append_hex_dump_bytes(builder: &mut String, bytes: &[u8]) {
+        Self::append_hex_dump_bytes_range(builder, bytes, 0, bytes.len());
     }
 
     pub fn append_hex_dump_bytes_range(
@@ -70,14 +74,20 @@ impl PrintBufferUtil {
         from_index: usize,
         length: usize,
     ) {
+        check_bounds(from_index, length, bytes.len());
         if length == 0 {
             return;
         }
-        check_bounds(from_index, length, bytes.len());
+        let src = &bytes[from_index..from_index + length];
         builder.reserve(length * 2);
-        for &b in &bytes[from_index..from_index + length] {
-            builder.push(HEX_CHARS[(b >> 4) as usize] as char);
-            builder.push(HEX_CHARS[(b & 0x0F) as usize] as char);
+        let mut stack = [0u8; 64];
+        for chunk in src.chunks(32) {
+            for (i, &b) in chunk.iter().enumerate() {
+                stack[i * 2] = HEX_CHARS[(b >> 4) as usize];
+                stack[i * 2 + 1] = HEX_CHARS[(b & 0x0F) as usize];
+            }
+            // SAFETY: `HEX_CHARS` contains pure ASCII.
+            builder.push_str(unsafe { core::str::from_utf8_unchecked(&stack[..chunk.len() * 2]) });
         }
     }
 
@@ -90,6 +100,7 @@ impl PrintBufferUtil {
         offset: usize,
         length: usize,
     ) -> String {
+        check_bounds(offset, length, buffer.capacity());
         if length == 0 {
             return String::new();
         }
@@ -113,6 +124,7 @@ impl PrintBufferUtil {
             return;
         }
 
+        let slice = &buffer.as_slice()[offset..offset + length];
         let newline = if cfg!(windows) { "\r\n" } else { "\n" };
         let rows = (length + 15) >> 4;
         builder.reserve((rows + 4) * 80);
@@ -127,43 +139,23 @@ impl PrintBufferUtil {
         let remainder = length & 15;
 
         for row in 0..full_rows {
-            let row_start_index = (row << 4) + offset;
-            Self::append_row_prefix(builder, newline, row, row_start_index);
-            for col in 0..16 {
-                let b = buffer.get_u8(row_start_index + col);
-                builder.push(' ');
-                builder.push(HEX_CHARS[(b >> 4) as usize] as char);
-                builder.push(HEX_CHARS[(b & 0x0F) as usize] as char);
-            }
-            builder.push_str(" |");
-            for col in 0..16 {
-                let b = buffer.get_u8(row_start_index + col);
-                builder.push(if b <= 0x1F || b >= 0x7F { '.' } else { b as char });
-            }
-            builder.push('|');
+            let row_off = row << 4;
+            let addr = if row < 4096 {
+                row_off as u32
+            } else {
+                (row_off + offset) as u32
+            };
+            Self::push_pretty_row(builder, newline, addr, &slice[row_off..row_off + 16]);
         }
 
         if remainder != 0 {
-            let tail_start = (full_rows << 4) + offset;
-            Self::append_row_prefix(builder, newline, full_rows, tail_start);
-            for col in 0..remainder {
-                let b = buffer.get_u8(tail_start + col);
-                builder.push(' ');
-                builder.push(HEX_CHARS[(b >> 4) as usize] as char);
-                builder.push(HEX_CHARS[(b & 0x0F) as usize] as char);
-            }
-            for _ in remainder..16 {
-                builder.push_str("   ");
-            }
-            builder.push_str(" |");
-            for col in 0..remainder {
-                let b = buffer.get_u8(tail_start + col);
-                builder.push(if b <= 0x1F || b >= 0x7F { '.' } else { b as char });
-            }
-            for _ in remainder..16 {
-                builder.push(' ');
-            }
-            builder.push('|');
+            let tail_off = full_rows << 4;
+            let addr = if full_rows < 4096 {
+                tail_off as u32
+            } else {
+                (tail_off + offset) as u32
+            };
+            Self::push_pretty_row(builder, newline, addr, &slice[tail_off..]);
         }
 
         builder.push_str(newline);
@@ -171,19 +163,29 @@ impl PrintBufferUtil {
     }
 
     #[inline]
-    fn append_row_prefix(
-        builder: &mut String,
-        newline: &str,
-        row: usize,
-        row_start_index: usize,
-    ) {
-        builder.push_str(newline);
-        builder.push('|');
-        if row < 4096 {
-            let _ = write!(builder, "{:08x}", row << 4);
-        } else {
-            let _ = write!(builder, "{:08x}", row_start_index as u32);
+    fn push_pretty_row(builder: &mut String, newline: &str, addr: u32, row_bytes: &[u8]) {
+        // Exact row layout: `|00000000| xx ... xx |................|` = 1 + 8 + 2 + 47 + 2 + 16 + 1 = 77 bytes.
+        let mut line = [b' '; 77];
+        line[0] = b'|';
+        for i in 0..8 {
+            line[1 + i] = HEX_CHARS[((addr >> (28 - i * 4)) & 0x0F) as usize];
         }
-        builder.push('|');
+        line[9] = b'|';
+        for (col, &b) in row_bytes.iter().enumerate() {
+            let pos = 10 + col * 3;
+            line[pos] = b' ';
+            line[pos + 1] = HEX_CHARS[(b >> 4) as usize];
+            line[pos + 2] = HEX_CHARS[(b & 0x0F) as usize];
+        }
+        line[58] = b' ';
+        line[59] = b'|';
+        for (col, &b) in row_bytes.iter().enumerate() {
+            line[60 + col] = if b <= 0x1F || b >= 0x7F { b'.' } else { b };
+        }
+        line[76] = b'|';
+
+        builder.push_str(newline);
+        // SAFETY: `line` is pure ASCII.
+        builder.push_str(unsafe { core::str::from_utf8_unchecked(&line) });
     }
 }

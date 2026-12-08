@@ -1,10 +1,14 @@
 use core::mem::MaybeUninit;
 
-use crate::collections::PrimitiveInt;
+use crate::collections::hashing::DEFAULT_LOAD_FACTOR;
+use crate::collections::prim2prim_map::Prim2PrimHashMap;
+use crate::collections::{ArrayUtil, PrimitiveInt};
 use crate::error::AgronaError;
 
-/// Fixed-capacity true-LRU cache (`IntLruCache` / `LongLruCache`) storing keys and inline values
-/// ordered from MRU (`0`) to LRU (`len - 1`).
+const NONE: u32 = u32::MAX;
+
+/// Fixed-capacity O(1) true-LRU cache (`IntLruCache` / `LongLruCache`) backed by a flat
+/// intrusive doubly-linked list and an open-addressing `Prim2PrimHashMap<K, u32>` index.
 pub struct PrimLruCache<K: PrimitiveInt, V, Factory, Closer>
 where
     Factory: FnMut(K) -> Option<V>,
@@ -12,8 +16,15 @@ where
 {
     capacity: usize,
     len: usize,
+    allocated: usize,
+    head: u32,
+    tail: u32,
+    free_head: u32,
     keys: Box<[K]>,
     values: Box<[MaybeUninit<V>]>,
+    prev: Box<[u32]>,
+    next: Box<[u32]>,
+    index: Prim2PrimHashMap<K, u32>,
     factory: Factory,
     closer: Closer,
 }
@@ -24,19 +35,31 @@ where
     Closer: FnMut(V),
 {
     pub fn try_new(capacity: usize, factory: Factory, closer: Closer) -> Result<Self, AgronaError> {
-        if capacity == 0 {
-            return Err(AgronaError::InvalidArgument(
-                "capacity must be > 0".to_string(),
-            ));
+        if capacity == 0 || capacity > ArrayUtil::MAX_CAPACITY {
+            return Err(AgronaError::InvalidArgument(format!(
+                "capacity={capacity} must be in 1..={}",
+                ArrayUtil::MAX_CAPACITY
+            )));
         }
         let mut values = Vec::with_capacity(capacity);
+        // SAFETY: `MaybeUninit<V>` does not require initialization.
         unsafe { values.set_len(capacity) };
+
+        let map_req = ((capacity as f64 / DEFAULT_LOAD_FACTOR as f64).ceil() as usize).max(8) + 1;
+        let index = Prim2PrimHashMap::with_capacity(map_req, DEFAULT_LOAD_FACTOR, NONE)?;
 
         Ok(Self {
             capacity,
             len: 0,
+            allocated: 0,
+            head: NONE,
+            tail: NONE,
+            free_head: NONE,
             keys: vec![K::ZERO; capacity].into_boxed_slice(),
             values: values.into_boxed_slice(),
+            prev: vec![NONE; capacity].into_boxed_slice(),
+            next: vec![NONE; capacity].into_boxed_slice(),
+            index,
             factory,
             closer,
         })
@@ -61,62 +84,122 @@ where
         self.len == 0
     }
 
-    /// Looks up `key`, promoting hits to MRU (`index 0`) or invoking `factory` on miss and
-    /// evicting LRU (`len - 1`) via `closer` when full.
+    #[inline]
+    fn move_to_head(&mut self, slot: usize) {
+        let s = slot as u32;
+        if s == self.head {
+            return;
+        }
+        let p = self.prev[slot];
+        let n = self.next[slot];
+        if p != NONE {
+            self.next[p as usize] = n;
+        }
+        if n != NONE {
+            self.prev[n as usize] = p;
+        } else {
+            self.tail = p;
+        }
+        let old_head = self.head;
+        self.prev[slot] = NONE;
+        self.next[slot] = old_head;
+        if old_head != NONE {
+            self.prev[old_head as usize] = s;
+        } else {
+            self.tail = s;
+        }
+        self.head = s;
+    }
+
+    #[inline]
+    fn push_head(&mut self, slot: usize) {
+        let s = slot as u32;
+        let old_head = self.head;
+        self.prev[slot] = NONE;
+        self.next[slot] = old_head;
+        if old_head != NONE {
+            self.prev[old_head as usize] = s;
+        } else {
+            self.tail = s;
+        }
+        self.head = s;
+    }
+
+    /// Looks up `key` in O(1) time, promoting hits to MRU (`head`) or invoking `factory` on miss
+    /// and evicting LRU (`tail`) via `closer` when full.
     pub fn lookup(&mut self, key: K) -> Option<&V> {
-        for i in 0..self.len {
-            if self.keys[i] == key {
-                if i > 0 {
-                    let v = unsafe { self.values[i].assume_init_read() };
-                    self.keys.copy_within(0..i, 1);
-                    unsafe {
-                        core::ptr::copy(
-                            self.values.as_ptr(),
-                            self.values.as_mut_ptr().add(1),
-                            i,
-                        );
-                    }
-                    self.keys[0] = key;
-                    self.values[0].write(v);
-                }
-                return Some(unsafe { self.values[0].assume_init_ref() });
-            }
+        let found = self.index.get_or_missing(key);
+        if found != NONE {
+            let slot = found as usize;
+            self.move_to_head(slot);
+            // SAFETY: active slot has initialized value.
+            return Some(unsafe { self.values[slot].assume_init_ref() });
         }
 
         let created = (self.factory)(key)?;
         if self.len == self.capacity {
-            let last = self.len - 1;
-            let evicted = unsafe { self.values[last].assume_init_read() };
+            let evict_slot = self.tail as usize;
+            let evict_key = self.keys[evict_slot];
+            let p = self.prev[evict_slot];
+            if p != NONE {
+                self.next[p as usize] = NONE;
+                self.tail = p;
+            } else {
+                self.head = NONE;
+                self.tail = NONE;
+            }
+            self.prev[evict_slot] = self.free_head;
+            self.free_head = evict_slot as u32;
             self.len -= 1;
+            self.index.remove(evict_key);
+            // SAFETY: slot was active and now unlinked before moving out & invoking `closer`.
+            let evicted = unsafe { self.values[evict_slot].assume_init_read() };
             (self.closer)(evicted);
         }
 
-        let shift_len = self.len;
-        if shift_len > 0 {
-            self.keys.copy_within(0..shift_len, 1);
-            unsafe {
-                core::ptr::copy(
-                    self.values.as_ptr(),
-                    self.values.as_mut_ptr().add(1),
-                    shift_len,
-                );
-            }
-        }
-        self.keys[0] = key;
-        self.values[0].write(created);
-        self.len += 1;
+        let slot = if self.free_head != NONE {
+            let s = self.free_head as usize;
+            self.free_head = self.prev[s];
+            s
+        } else {
+            let s = self.allocated;
+            self.allocated += 1;
+            s
+        };
 
-        Some(unsafe { self.values[0].assume_init_ref() })
+        self.keys[slot] = key;
+        self.values[slot].write(created);
+        self.push_head(slot);
+        self.len += 1;
+        self.index.put(key, slot as u32);
+
+        // SAFETY: `slot` was just written.
+        Some(unsafe { self.values[slot].assume_init_ref() })
     }
 
-    /// Idempotently closes and clears all cached entries.
+    /// Idempotently closes and clears all cached entries in LRU-to-MRU order (resumable on panic).
     pub fn close(&mut self) {
-        while self.len > 0 {
-            let idx = self.len - 1;
-            let v = unsafe { self.values[idx].assume_init_read() };
-            self.len = idx;
+        while self.tail != NONE {
+            let slot = self.tail as usize;
+            let key = self.keys[slot];
+            let p = self.prev[slot];
+            if p != NONE {
+                self.next[p as usize] = NONE;
+                self.tail = p;
+            } else {
+                self.head = NONE;
+                self.tail = NONE;
+            }
+            self.prev[slot] = self.free_head;
+            self.free_head = slot as u32;
+            self.len -= 1;
+            self.index.remove(key);
+            // SAFETY: slot was unlinked and removed before invoking `closer`.
+            let v = unsafe { self.values[slot].assume_init_read() };
             (self.closer)(v);
         }
+        self.allocated = 0;
+        self.free_head = NONE;
     }
 }
 

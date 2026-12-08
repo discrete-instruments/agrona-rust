@@ -5,12 +5,15 @@ use crate::bit_util::BitUtil;
 use crate::error::AgronaError;
 
 /// Time unit for [`DeadlineTimerWheel`] tick resolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TimeUnit {
     Nanoseconds,
     Microseconds,
     Milliseconds,
     Seconds,
+    Minutes,
+    Hours,
+    Days,
 }
 
 impl TimeUnit {
@@ -21,6 +24,9 @@ impl TimeUnit {
             Self::Microseconds => duration.saturating_mul(1_000),
             Self::Milliseconds => duration.saturating_mul(1_000_000),
             Self::Seconds => duration.saturating_mul(1_000_000_000),
+            Self::Minutes => duration.saturating_mul(60 * 1_000_000_000),
+            Self::Hours => duration.saturating_mul(3_600 * 1_000_000_000),
+            Self::Days => duration.saturating_mul(86_400 * 1_000_000_000),
         }
     }
 
@@ -31,13 +37,16 @@ impl TimeUnit {
             Self::Microseconds => Duration::from_micros(amount),
             Self::Milliseconds => Duration::from_millis(amount),
             Self::Seconds => Duration::from_secs(amount),
+            Self::Minutes => Duration::from_secs(amount.saturating_mul(60)),
+            Self::Hours => Duration::from_secs(amount.saturating_mul(3_600)),
+            Self::Days => Duration::from_secs(amount.saturating_mul(86_400)),
         }
     }
 }
 
 /// Scalable deadline timer wheel with O(1) schedule and cancel, matching
 /// `org.agrona.DeadlineTimerWheel` (including commit #414 re-arming during expired tick poll).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DeadlineTimerWheel {
     time_unit: TimeUnit,
     tick_resolution: i64,
@@ -51,8 +60,10 @@ pub struct DeadlineTimerWheel {
     allocation_bits_to_shift: u32,
     poll_index: usize,
     is_polling_expired_tick: bool,
+    active_poll_slot: usize,
     wheel: Vec<i64>,
     spoke_counts: Vec<u32>,
+    free_hints: Vec<usize>,
 }
 
 struct PollScope<'a> {
@@ -78,6 +89,7 @@ impl DerefMut for PollScope<'_> {
 impl Drop for PollScope<'_> {
     fn drop(&mut self) {
         self.inner.is_polling_expired_tick = false;
+        self.inner.active_poll_slot = usize::MAX;
     }
 }
 
@@ -145,8 +157,10 @@ impl DeadlineTimerWheel {
             allocation_bits_to_shift: initial_tick_allocation.trailing_zeros(),
             poll_index: 0,
             is_polling_expired_tick: false,
+            active_poll_slot: usize::MAX,
             wheel: vec![Self::NULL_DEADLINE; total_slots],
             spoke_counts: vec![0u32; ticks_per_wheel],
+            free_hints: vec![0usize; ticks_per_wheel],
         })
     }
 
@@ -236,10 +250,11 @@ impl DeadlineTimerWheel {
         // schedule into `current_tick + 1` so it fires on the next poll instead of waiting a
         // full wheel revolution.
         let earliest_tick = if self.is_polling_expired_tick {
-            self.current_tick + 1
+            self.current_tick.wrapping_add(1)
         } else {
             self.current_tick
         };
+        let reserved_slot = self.active_poll_slot;
 
         let deadline_tick =
             ((deadline.wrapping_sub(self.start_time)) >> self.resolution_bits_to_shift)
@@ -250,22 +265,33 @@ impl DeadlineTimerWheel {
         // SAFETY: `spoke_index = deadline_tick & tick_mask < ticks_per_wheel == spoke_counts.len()`,
         // and `tick_start_index + self.tick_allocation <= self.wheel.len()`.
         let count = unsafe { *self.spoke_counts.get_unchecked(spoke_index) } as usize;
-        if count == 0 {
+        let in_active_spoke = reserved_slot != usize::MAX
+            && spoke_index == ((self.current_tick as usize) & self.tick_mask);
+        if count == 0 && !(in_active_spoke && reserved_slot == 0) {
             unsafe {
                 *self.wheel.get_unchecked_mut(tick_start_index) = deadline;
                 *self.spoke_counts.get_unchecked_mut(spoke_index) = 1;
+                *self.free_hints.get_unchecked_mut(spoke_index) = 1 & (self.tick_allocation - 1);
             }
             self.timer_count += 1;
             return Ok(Self::timer_id_for_slot(spoke_index, 0));
         }
 
         if count < self.tick_allocation {
-            for i in 0..self.tick_allocation {
+            let alloc = self.tick_allocation;
+            let alloc_mask = alloc - 1;
+            let start_hint = unsafe { *self.free_hints.get_unchecked(spoke_index) } & alloc_mask;
+            for step in 0..alloc {
+                let i = (start_hint + step) & alloc_mask;
+                if in_active_spoke && i == reserved_slot {
+                    continue;
+                }
                 let idx = tick_start_index + i;
                 if unsafe { *self.wheel.get_unchecked(idx) } == Self::NULL_DEADLINE {
                     unsafe {
                         *self.wheel.get_unchecked_mut(idx) = deadline;
                         *self.spoke_counts.get_unchecked_mut(spoke_index) += 1;
+                        *self.free_hints.get_unchecked_mut(spoke_index) = (i + 1) & alloc_mask;
                     }
                     self.timer_count += 1;
                     return Ok(Self::timer_id_for_slot(spoke_index, i));
@@ -278,6 +304,7 @@ impl DeadlineTimerWheel {
         let new_tick_start = spoke_index << self.allocation_bits_to_shift;
         self.wheel[new_tick_start + old_allocation] = deadline;
         self.spoke_counts[spoke_index] += 1;
+        self.free_hints[spoke_index] = (old_allocation + 1) & (self.tick_allocation - 1);
         self.timer_count += 1;
 
         Ok(Self::timer_id_for_slot(spoke_index, old_allocation))
@@ -304,6 +331,7 @@ impl DeadlineTimerWheel {
             if self.wheel[idx] != Self::NULL_DEADLINE {
                 self.wheel[idx] = Self::NULL_DEADLINE;
                 self.spoke_counts[spoke_index as usize] -= 1;
+                self.free_hints[spoke_index as usize] = tick_index as usize;
                 self.timer_count -= 1;
                 return true;
             }
@@ -329,20 +357,18 @@ impl DeadlineTimerWheel {
 
     /// Clears all active timers without shrinking capacity or resetting `current_tick`.
     pub fn clear(&mut self) {
-        let mut remaining = self.timer_count;
-        if remaining == 0 {
+        if self.timer_count == 0 {
             return;
         }
-        self.spoke_counts.fill(0);
-        for slot in &mut self.wheel {
-            if *slot != Self::NULL_DEADLINE {
-                *slot = Self::NULL_DEADLINE;
-                remaining -= 1;
-                if remaining <= 0 {
-                    self.timer_count = 0;
-                    return;
-                }
+        let alloc = self.tick_allocation;
+        let shift = self.allocation_bits_to_shift;
+        for (spoke, count) in self.spoke_counts.iter_mut().enumerate() {
+            if *count > 0 {
+                let start = spoke << shift;
+                self.wheel[start..start + alloc].fill(Self::NULL_DEADLINE);
+                *count = 0;
             }
+            self.free_hints[spoke] = 0;
         }
         self.timer_count = 0;
     }
@@ -356,15 +382,25 @@ impl DeadlineTimerWheel {
         if remaining == 0 {
             return;
         }
-        let alloc_mask = self.tick_allocation - 1;
-        for (i, &deadline) in self.wheel.iter().enumerate() {
-            if deadline != Self::NULL_DEADLINE {
-                let spoke = i >> self.allocation_bits_to_shift;
-                let slot = i & alloc_mask;
-                consumer(deadline, Self::timer_id_for_slot(spoke, slot));
-                remaining -= 1;
-                if remaining <= 0 {
-                    return;
+        let alloc = self.tick_allocation;
+        let shift = self.allocation_bits_to_shift;
+        for (spoke, &count) in self.spoke_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let start = spoke << shift;
+            let mut found_in_spoke = 0u32;
+            for (slot, &deadline) in self.wheel[start..start + alloc].iter().enumerate() {
+                if deadline != Self::NULL_DEADLINE {
+                    consumer(deadline, Self::timer_id_for_slot(spoke, slot));
+                    found_in_spoke += 1;
+                    remaining -= 1;
+                    if remaining <= 0 {
+                        return;
+                    }
+                    if found_in_spoke == count {
+                        break;
+                    }
                 }
             }
         }
@@ -384,7 +420,7 @@ impl DeadlineTimerWheel {
             let spoke_index = (self.current_tick as usize) & self.tick_mask;
             if unsafe { *self.spoke_counts.get_unchecked(spoke_index) } == 0 {
                 if expiry_limit > 0 && now >= self.current_tick_time0() {
-                    self.current_tick += 1;
+                    self.current_tick = self.current_tick.wrapping_add(1);
                     self.poll_index = 0;
                 }
                 return 0;
@@ -400,17 +436,20 @@ impl DeadlineTimerWheel {
                 let wheel_index = (spoke_index << scope.allocation_bits_to_shift) + poll_idx;
                 let deadline = unsafe { *scope.wheel.get_unchecked(wheel_index) };
 
-                if now >= deadline {
+                if deadline != Self::NULL_DEADLINE && now >= deadline {
                     unsafe {
                         *scope.wheel.get_unchecked_mut(wheel_index) = Self::NULL_DEADLINE;
                         *scope.spoke_counts.get_unchecked_mut(spoke_index) -= 1;
                     }
                     scope.timer_count -= 1;
                     timers_expired += 1;
+                    scope.active_poll_slot = poll_idx;
 
                     let timer_id = Self::timer_id_for_slot(spoke_index, poll_idx);
                     let time_unit = scope.time_unit;
-                    if !handler(&mut scope, time_unit, now, timer_id) {
+                    let accepted = handler(&mut scope, time_unit, now, timer_id);
+                    scope.active_poll_slot = usize::MAX;
+                    if !accepted {
                         let restore_idx =
                             (spoke_index << scope.allocation_bits_to_shift) + poll_idx;
                         unsafe {
@@ -430,13 +469,13 @@ impl DeadlineTimerWheel {
             }
 
             if expiry_limit > timers_expired && now >= scope.current_tick_time0() {
-                scope.current_tick += 1;
+                scope.current_tick = scope.current_tick.wrapping_add(1);
                 scope.poll_index = 0;
             } else if scope.poll_index >= scope.tick_allocation {
                 scope.poll_index = 0;
             }
         } else if now >= self.current_tick_time0() {
-            self.current_tick += 1;
+            self.current_tick = self.current_tick.wrapping_add(1);
             self.poll_index = 0;
         }
 
@@ -466,7 +505,10 @@ impl DeadlineTimerWheel {
         let new_shift = new_allocation.trailing_zeros();
 
         let mut new_wheel = vec![Self::NULL_DEADLINE; new_len];
-        for spoke in 0..self.ticks_per_wheel {
+        for (spoke, &count) in self.spoke_counts.iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
             let old_start = spoke << old_shift;
             let new_start = spoke << new_shift;
             new_wheel[new_start..new_start + old_allocation]

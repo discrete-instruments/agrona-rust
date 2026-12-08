@@ -156,6 +156,11 @@ impl AsciiEncoding {
         value >= 0x30 && value <= 0x39
     }
 
+    #[inline(always)]
+    pub const fn is_digit_char(value: char) -> bool {
+        value.is_ascii_digit()
+    }
+
     #[inline]
     pub fn get_digit(index: usize, value: u8) -> Result<i32, AsciiNumberFormatError> {
         if !Self::is_digit(value) {
@@ -165,6 +170,16 @@ impl AsciiEncoding {
             )));
         }
         Ok((value - 0x30) as i32)
+    }
+
+    #[inline]
+    pub fn get_digit_char(index: usize, value: char) -> Result<i32, AsciiNumberFormatError> {
+        if !Self::is_digit_char(value) {
+            return Err(AsciiNumberFormatError::new(format!(
+                "'{value}' is not a valid digit @ {index}"
+            )));
+        }
+        Ok((value as u32 - 0x30) as i32)
     }
 
     /// SWAR check for 4 ASCII digits packed in a `u32`.
@@ -275,13 +290,7 @@ impl AsciiEncoding {
         }
 
         let negative = bytes[0] == MINUS_SIGN;
-        let mut i = 0usize;
-        if negative {
-            i = 1;
-            if bytes.len() == 1 {
-                return Err(Self::err_parse_int(bytes));
-            }
-        }
+        let i = if negative { 1 } else { 0 };
 
         if bytes.len() - i < INT_MAX_DIGITS {
             let tally = Self::parse_positive_int_ascii(bytes, i)?;
@@ -327,6 +336,30 @@ impl AsciiEncoding {
             }
             Ok(tally as i32)
         }
+    }
+
+    /// Parses an ASCII-encoded signed 32-bit integer from `&str`.
+    #[inline]
+    pub fn parse_int_ascii_str(s: &str) -> Result<i32, AsciiNumberFormatError> {
+        Self::parse_int_ascii(s.as_bytes())
+    }
+
+    /// Parses a non-negative ASCII-encoded 32-bit integer from `&str`.
+    #[inline]
+    pub fn parse_natural_int_ascii_str(s: &str) -> Result<i32, AsciiNumberFormatError> {
+        Self::parse_natural_int_ascii(s.as_bytes())
+    }
+
+    /// Parses an ASCII-encoded signed 64-bit integer from `&str`.
+    #[inline]
+    pub fn parse_long_ascii_str(s: &str) -> Result<i64, AsciiNumberFormatError> {
+        Self::parse_long_ascii(s.as_bytes())
+    }
+
+    /// Parses a non-negative ASCII-encoded 64-bit integer from `&str`.
+    #[inline]
+    pub fn parse_natural_long_ascii_str(s: &str) -> Result<i64, AsciiNumberFormatError> {
+        Self::parse_natural_long_ascii(s.as_bytes())
     }
 
     #[inline]
@@ -426,13 +459,7 @@ impl AsciiEncoding {
         }
 
         let negative = bytes[0] == MINUS_SIGN;
-        let mut i = 0usize;
-        if negative {
-            i = 1;
-            if bytes.len() == 1 {
-                return Err(Self::err_parse_long(bytes));
-            }
-        }
+        let i = if negative { 1 } else { 0 };
 
         if bytes.len() - i < LONG_MAX_DIGITS {
             let tally = Self::parse_positive_long_ascii(bytes, i)?;
@@ -675,6 +702,18 @@ impl AsciiEncoding {
         }
         let mut remainder = value;
         let mut i = dst.len();
+        let ptr = dst.as_mut_ptr();
+        let digits_ptr = ASCII_DIGITS.as_ptr();
+        while i >= 2 && remainder >= 10 {
+            let q = remainder / 100;
+            let r = ((remainder - q * 100) as usize) << 1;
+            i -= 2;
+            // SAFETY: `i + 2 <= dst.len()` and `r <= 198`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(digits_ptr.add(r), ptr.add(i), 2);
+            }
+            remainder = q;
+        }
         while i > 0 {
             i -= 1;
             let q = remainder / 10;
@@ -698,13 +737,17 @@ impl AsciiEncoding {
         value: i32,
         end_exclusive: usize,
     ) -> usize {
+        assert!(value >= 0, "natural value must be >= 0: {value}");
+        assert!(end_exclusive <= buf.len(), "end_exclusive out of bounds");
         if value == 0 {
-            buf[end_exclusive - 1] = ZERO;
-            return end_exclusive - 1;
+            let start = end_exclusive.checked_sub(1).expect("end_exclusive < 1");
+            buf[start] = ZERO;
+            return start;
         }
         let digit_count = Self::digit_count_i32(value);
-        let start = end_exclusive - digit_count;
-        assert!(end_exclusive <= buf.len(), "end_exclusive out of bounds");
+        let start = end_exclusive
+            .checked_sub(digit_count)
+            .expect("end_exclusive < digit_count");
         // SAFETY: `value > 0` and `start..end_exclusive` is inside `buf` with len == `digit_count`.
         unsafe {
             Self::write_positive_int_digits_unchecked(

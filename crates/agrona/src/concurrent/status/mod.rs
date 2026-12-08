@@ -1,4 +1,5 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::bit_util::{CACHE_LINE_LENGTH, SIZE_OF_INT, SIZE_OF_LONG};
@@ -72,7 +73,12 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         values_buffer: V,
         charset: CounterCharset,
     ) -> Result<Self, AgronaError> {
-        let required_meta = values_buffer.capacity().saturating_mul(4);
+        meta_data_buffer.verify_alignment()?;
+        values_buffer.verify_alignment()?;
+        let required_meta = values_buffer
+            .capacity()
+            .checked_mul(4)
+            .ok_or_else(|| AgronaError::InvalidArgument("values_buffer capacity overflow".to_string()))?;
         if meta_data_buffer.capacity() < required_meta {
             return Err(AgronaError::InvalidArgument(format!(
                 "metadata buffer capacity={} < required {}",
@@ -134,7 +140,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         self.validate_counter_id(counter_id)?;
         Ok(self
             .values_buffer
-            .get_i64_volatile(Self::counter_offset(counter_id)))
+            .get_i64_acquire(Self::counter_offset(counter_id)))
     }
 
     #[inline]
@@ -142,7 +148,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         self.validate_counter_id(counter_id)?;
         Ok(self
             .values_buffer
-            .get_i64_volatile(Self::counter_offset(counter_id) + Self::REGISTRATION_ID_OFFSET))
+            .get_i64_acquire(Self::counter_offset(counter_id) + Self::REGISTRATION_ID_OFFSET))
     }
 
     #[inline]
@@ -166,7 +172,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         self.validate_counter_id(counter_id)?;
         Ok(self
             .meta_data_buffer
-            .get_i32_volatile(Self::meta_data_offset(counter_id)))
+            .get_i32_acquire(Self::meta_data_offset(counter_id)))
     }
 
     #[inline]
@@ -205,7 +211,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     ) -> &'a str {
         let label_size = self
             .meta_data_buffer
-            .get_i32_volatile(meta_offset + Self::LABEL_OFFSET)
+            .get_i32_acquire(meta_offset + Self::LABEL_OFFSET)
             .clamp(0, Self::MAX_LABEL_LENGTH as i32) as usize;
         if label_size == 0 {
             return "";
@@ -245,7 +251,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         let mut fallback = String::new();
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
-            let state = self.meta_data_buffer.get_i32_volatile(meta_offset);
+            let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
             if state == Self::RECORD_ALLOCATED {
                 let label = self.read_label(meta_offset, &mut buf, &mut fallback);
                 consumer(counter_id, label);
@@ -260,11 +266,11 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         let mut fallback = String::new();
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
-            let state = self.meta_data_buffer.get_i32_volatile(meta_offset);
+            let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
             if state == Self::RECORD_ALLOCATED {
                 let value = self
                     .values_buffer
-                    .get_i64_volatile(Self::counter_offset(counter_id));
+                    .get_i64_acquire(Self::counter_offset(counter_id));
                 let label = self.read_label(meta_offset, &mut buf, &mut fallback);
                 consumer(value, counter_id, label);
             } else if state == Self::RECORD_UNUSED {
@@ -274,21 +280,24 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     }
 
     pub fn for_each_metadata<F: FnMut(i32, i32, UnsafeBuffer, &str)>(&self, mut consumer: F) {
-        let mut key_buf = [0u8; 112];
         let mut label_buf = [0u8; MAX_LABEL_LEN];
         let mut fallback = String::new();
+        let meta_ptr = self.meta_data_buffer.raw_ptr();
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
-            let state = self.meta_data_buffer.get_i32_volatile(meta_offset);
+            let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
             if state == Self::RECORD_ALLOCATED {
                 let type_id = self
                     .meta_data_buffer
                     .get_i32_opaque(meta_offset + Self::TYPE_ID_OFFSET);
                 let label = self.read_label(meta_offset, &mut label_buf, &mut fallback);
-                self.meta_data_buffer
-                    .get_bytes_relaxed(meta_offset + Self::KEY_OFFSET, &mut key_buf);
+                // SAFETY: `meta_offset + KEY_OFFSET + MAX_KEY_LENGTH <= meta_data_buffer.capacity()`
+                // and points directly into `self.meta_data_buffer` (non-dangling for caller scope).
                 let key_view = unsafe {
-                    UnsafeBuffer::from_raw_parts(key_buf.as_mut_ptr(), Self::MAX_KEY_LENGTH)
+                    UnsafeBuffer::from_raw_parts(
+                        meta_ptr.add(meta_offset + Self::KEY_OFFSET),
+                        Self::MAX_KEY_LENGTH,
+                    )
                 };
                 consumer(counter_id, type_id, key_view, label);
             } else if state == Self::RECORD_UNUSED {
@@ -300,9 +309,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     pub fn find_by_registration_id(&self, registration_id: i64) -> i32 {
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
-            let state = self.meta_data_buffer.get_i32_volatile(meta_offset);
+            let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
             if state == Self::RECORD_ALLOCATED {
-                let reg_id = self.values_buffer.get_i64_volatile(
+                let reg_id = self.values_buffer.get_i64_acquire(
                     Self::counter_offset(counter_id) + Self::REGISTRATION_ID_OFFSET,
                 );
                 if reg_id == registration_id {
@@ -318,13 +327,13 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     pub fn find_by_type_id_and_registration_id(&self, type_id: i32, registration_id: i64) -> i32 {
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
-            let state = self.meta_data_buffer.get_i32_volatile(meta_offset);
+            let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
             if state == Self::RECORD_ALLOCATED {
                 let rec_type_id = self
                     .meta_data_buffer
                     .get_i32_opaque(meta_offset + Self::TYPE_ID_OFFSET);
                 if rec_type_id == type_id {
-                    let reg_id = self.values_buffer.get_i64_volatile(
+                    let reg_id = self.values_buffer.get_i64_acquire(
                         Self::counter_offset(counter_id) + Self::REGISTRATION_ID_OFFSET,
                     );
                     if reg_id == registration_id {
@@ -350,7 +359,7 @@ pub struct CountersManager<
     epoch_clock: C,
     free_to_reuse_timeout_ms: i64,
     high_water_mark_id: i32,
-    free_list: Vec<i32>,
+    free_list: VecDeque<i32>,
 }
 
 impl<M: AtomicBuffer, V: AtomicBuffer> CountersManager<M, V, CachedEpochClock> {
@@ -373,20 +382,26 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         epoch_clock: C,
         free_to_reuse_timeout_ms: i64,
     ) -> Result<Self, AgronaError> {
-        values_buffer.verify_alignment()?;
+        meta_data_buffer.assert_writable();
+        values_buffer.assert_writable();
         let reader = CountersReader::with_charset(meta_data_buffer, values_buffer, charset)?;
         Ok(Self {
             reader,
             epoch_clock,
             free_to_reuse_timeout_ms,
             high_water_mark_id: -1,
-            free_list: Vec::new(),
+            free_list: VecDeque::new(),
         })
     }
 
     #[inline]
     pub fn reader(&self) -> &CountersReader<M, V> {
         &self.reader
+    }
+
+    #[inline]
+    pub fn epoch_clock(&self) -> &C {
+        &self.epoch_clock
     }
 
     #[inline]
@@ -413,7 +428,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         remaining_unallocated + free_reusable
     }
 
-    fn next_counter_id(&mut self) -> Result<i32, AgronaError> {
+    fn next_counter_id(&mut self) -> Result<(i32, bool), AgronaError> {
         if !self.free_list.is_empty() {
             let now_ms = self.epoch_clock.time();
             for idx in 0..self.free_list.len() {
@@ -438,7 +453,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
                         CountersReader::<M, V>::DEFAULT_REFERENCE_ID,
                     );
                     self.reader.values_buffer.put_i64_release(off, 0);
-                    return Ok(counter_id);
+                    return Ok((counter_id, true));
                 }
             }
         }
@@ -451,7 +466,17 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
             )));
         }
         self.high_water_mark_id = next_id;
-        Ok(next_id)
+        Ok((next_id, false))
+    }
+
+    fn rollback_counter_id(&mut self, counter_id: i32, from_free_list: bool) {
+        if from_free_list {
+            self.free_list.push_front(counter_id);
+        } else if self.high_water_mark_id == counter_id {
+            self.high_water_mark_id -= 1;
+        } else {
+            self.free_list.push_back(counter_id);
+        }
     }
 
     pub fn allocate(&mut self, label: &str) -> Result<i32, AgronaError> {
@@ -459,7 +484,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
     }
 
     pub fn allocate_with_type(&mut self, type_id: i32, label: &str) -> Result<i32, AgronaError> {
-        let counter_id = self.next_counter_id()?;
+        let (counter_id, _) = self.next_counter_id()?;
         let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
         self.reader.meta_data_buffer.put_i32_opaque(
             meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
@@ -485,20 +510,73 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
     where
         F: FnMut(&mut [u8; 112]),
     {
-        let counter_id = self.next_counter_id()?;
+        let (counter_id, from_free) = self.next_counter_id()?;
         let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
-        self.reader.meta_data_buffer.put_i32_opaque(
-            meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
-            type_id,
-        );
         let mut key_buf = [0u8; 112];
         self.reader
             .meta_data_buffer
             .get_bytes_at(meta_offset + CountersReader::<M, V>::KEY_OFFSET, &mut key_buf);
-        key_writer(&mut key_buf);
+        let write_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            key_writer(&mut key_buf);
+        }));
+        if let Err(payload) = write_res {
+            self.rollback_counter_id(counter_id, from_free);
+            std::panic::resume_unwind(payload);
+        }
+        self.reader.meta_data_buffer.put_i32_opaque(
+            meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
+            type_id,
+        );
         self.reader
             .meta_data_buffer
             .put_bytes_at(meta_offset + CountersReader::<M, V>::KEY_OFFSET, &key_buf);
+        self.put_label_at(meta_offset, label);
+        self.reader.meta_data_buffer.put_i64_opaque(
+            meta_offset + CountersReader::<M, V>::FREE_FOR_REUSE_DEADLINE_OFFSET,
+            CountersReader::<M, V>::NOT_FREE_TO_REUSE,
+        );
+        self.reader
+            .meta_data_buffer
+            .put_i32_release(meta_offset, CountersReader::<M, V>::RECORD_ALLOCATED);
+        Ok(counter_id)
+    }
+
+    pub fn allocate_with_key_buffer<F>(
+        &mut self,
+        label: &str,
+        type_id: i32,
+        mut key_writer: F,
+    ) -> Result<i32, AgronaError>
+    where
+        F: FnMut(&mut UnsafeBuffer),
+    {
+        let (counter_id, from_free) = self.next_counter_id()?;
+        let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
+        let mut key_view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.reader
+                    .meta_data_buffer
+                    .raw_ptr()
+                    .add(meta_offset + CountersReader::<M, V>::KEY_OFFSET),
+                CountersReader::<M, V>::MAX_KEY_LENGTH,
+            )
+        };
+        let write_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            key_writer(&mut key_view);
+        }));
+        if let Err(payload) = write_res {
+            self.reader.meta_data_buffer.set_memory_at(
+                meta_offset + CountersReader::<M, V>::KEY_OFFSET,
+                CountersReader::<M, V>::MAX_KEY_LENGTH,
+                0,
+            );
+            self.rollback_counter_id(counter_id, from_free);
+            std::panic::resume_unwind(payload);
+        }
+        self.reader.meta_data_buffer.put_i32_opaque(
+            meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
+            type_id,
+        );
         self.put_label_at(meta_offset, label);
         self.reader.meta_data_buffer.put_i64_opaque(
             meta_offset + CountersReader::<M, V>::FREE_FOR_REUSE_DEADLINE_OFFSET,
@@ -516,7 +594,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         key: &[u8],
         label: &[u8],
     ) -> Result<i32, AgronaError> {
-        let counter_id = self.next_counter_id()?;
+        let (counter_id, _) = self.next_counter_id()?;
         let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
         self.reader.meta_data_buffer.put_i32_opaque(
             meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
@@ -530,16 +608,16 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
             );
         }
         let label_len = label.len().min(CountersReader::<M, V>::MAX_LABEL_LENGTH);
-        self.reader.meta_data_buffer.put_i32_opaque(
-            meta_offset + CountersReader::<M, V>::LABEL_OFFSET,
-            label_len as i32,
-        );
         if label_len > 0 {
             self.reader.meta_data_buffer.put_bytes_at(
                 meta_offset + CountersReader::<M, V>::LABEL_OFFSET + SIZE_OF_INT,
                 &label[..label_len],
             );
         }
+        self.reader.meta_data_buffer.put_i32_release(
+            meta_offset + CountersReader::<M, V>::LABEL_OFFSET,
+            label_len as i32,
+        );
         self.reader.meta_data_buffer.put_i64_opaque(
             meta_offset + CountersReader::<M, V>::FREE_FOR_REUSE_DEADLINE_OFFSET,
             CountersReader::<M, V>::NOT_FREE_TO_REUSE,
@@ -548,6 +626,51 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
             .meta_data_buffer
             .put_i32_release(meta_offset, CountersReader::<M, V>::RECORD_ALLOCATED);
         Ok(counter_id)
+    }
+
+    pub fn new_counter(&mut self, label: &str) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+        let id = self.allocate(label)?;
+        let view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.reader.values_buffer.raw_ptr(),
+                self.reader.values_buffer.capacity(),
+            )
+        };
+        AtomicCounter::new(view, id)
+    }
+
+    pub fn new_counter_with_type(
+        &mut self,
+        type_id: i32,
+        label: &str,
+    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+        let id = self.allocate_with_type(type_id, label)?;
+        let view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.reader.values_buffer.raw_ptr(),
+                self.reader.values_buffer.capacity(),
+            )
+        };
+        AtomicCounter::new(view, id)
+    }
+
+    pub fn new_counter_with_key<F>(
+        &mut self,
+        label: &str,
+        type_id: i32,
+        key_writer: F,
+    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError>
+    where
+        F: FnMut(&mut [u8; 112]),
+    {
+        let id = self.allocate_with_key(label, type_id, key_writer)?;
+        let view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.reader.values_buffer.raw_ptr(),
+                self.reader.values_buffer.capacity(),
+            )
+        };
+        AtomicCounter::new(view, id)
     }
 
     pub fn free(&mut self, counter_id: i32) -> Result<(), AgronaError> {
@@ -575,7 +698,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
             meta_offset + CountersReader::<M, V>::FREE_FOR_REUSE_DEADLINE_OFFSET,
             deadline,
         );
-        self.free_list.push(counter_id);
+        self.free_list.push_back(counter_id);
         Ok(())
     }
 
@@ -709,15 +832,39 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
     }
 
     fn put_label_at(&self, meta_offset: usize, label: &str) {
-        let mut buf = [0u8; MAX_LABEL_LEN];
-        let encoded_len =
-            self.encode_label_into(label, CountersReader::<M, V>::MAX_LABEL_LENGTH, &mut buf);
-        if encoded_len > 0 {
-            self.reader.meta_data_buffer.put_bytes_at(
-                meta_offset + CountersReader::<M, V>::LABEL_OFFSET + SIZE_OF_INT,
-                &buf[..encoded_len],
-            );
-        }
+        let data_off = meta_offset + CountersReader::<M, V>::LABEL_OFFSET + SIZE_OF_INT;
+        let max_len = CountersReader::<M, V>::MAX_LABEL_LENGTH;
+        let encoded_len = match self.reader.charset {
+            CounterCharset::Utf8 => {
+                let bytes = label.as_bytes();
+                let mut cap = bytes.len().min(max_len);
+                while cap > 0 && !label.is_char_boundary(cap) {
+                    cap -= 1;
+                }
+                if cap > 0 {
+                    self.reader.meta_data_buffer.put_bytes_at(data_off, &bytes[..cap]);
+                }
+                cap
+            }
+            CounterCharset::Ascii => {
+                if label.is_ascii() {
+                    let cap = label.len().min(max_len);
+                    if cap > 0 {
+                        self.reader
+                            .meta_data_buffer
+                            .put_bytes_at(data_off, &label.as_bytes()[..cap]);
+                    }
+                    cap
+                } else {
+                    let mut buf = [0u8; MAX_LABEL_LEN];
+                    let len = self.encode_label_into(label, max_len, &mut buf);
+                    if len > 0 {
+                        self.reader.meta_data_buffer.put_bytes_at(data_off, &buf[..len]);
+                    }
+                    len
+                }
+            }
+        };
         self.reader.meta_data_buffer.put_i32_release(
             meta_offset + CountersReader::<M, V>::LABEL_OFFSET,
             encoded_len as i32,
@@ -736,7 +883,29 @@ pub struct ConcurrentCountersManager<
     reader: CountersReader<UnsafeBuffer, UnsafeBuffer>,
 }
 
+impl<M: AtomicBuffer, V: AtomicBuffer> ConcurrentCountersManager<M, V, CachedEpochClock> {
+    pub fn from_buffers(meta_data_buffer: M, values_buffer: V) -> Result<Self, AgronaError> {
+        Self::new(CountersManager::new(meta_data_buffer, values_buffer)?)
+    }
+}
+
 impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<M, V, C> {
+    pub fn with_clock(
+        meta_data_buffer: M,
+        values_buffer: V,
+        charset: CounterCharset,
+        epoch_clock: C,
+        free_to_reuse_timeout_ms: i64,
+    ) -> Result<Self, AgronaError> {
+        Self::new(CountersManager::with_clock(
+            meta_data_buffer,
+            values_buffer,
+            charset,
+            epoch_clock,
+            free_to_reuse_timeout_ms,
+        )?)
+    }
+
     pub fn new(manager: CountersManager<M, V, C>) -> Result<Self, AgronaError> {
         let meta_view = unsafe {
             UnsafeBuffer::from_raw_parts(
@@ -762,6 +931,11 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
         &self.reader
     }
 
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.reader.capacity()
+    }
+
     pub fn available(&self) -> usize {
         self.inner.lock().expect("poisoned ConcurrentCountersManager").available()
     }
@@ -778,6 +952,21 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
             .lock()
             .expect("poisoned ConcurrentCountersManager")
             .allocate_with_type(type_id, label)
+    }
+
+    pub fn allocate_with_key<F>(
+        &self,
+        label: &str,
+        type_id: i32,
+        key_writer: F,
+    ) -> Result<i32, AgronaError>
+    where
+        F: FnMut(&mut [u8; 112]),
+    {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .allocate_with_key(label, type_id, key_writer)
     }
 
     pub fn allocate_raw(&self, type_id: i32, key: &[u8], label: &[u8]) -> Result<i32, AgronaError> {
@@ -812,11 +1001,36 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
             .set_counter_registration_id(counter_id, registration_id)
     }
 
+    pub fn set_counter_owner_id(&self, counter_id: i32, owner_id: i64) -> Result<(), AgronaError> {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .set_counter_owner_id(counter_id, owner_id)
+    }
+
+    pub fn set_counter_reference_id(
+        &self,
+        counter_id: i32,
+        reference_id: i64,
+    ) -> Result<(), AgronaError> {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .set_counter_reference_id(counter_id, reference_id)
+    }
+
     pub fn set_counter_label(&self, counter_id: i32, label: &str) -> Result<(), AgronaError> {
         self.inner
             .lock()
             .expect("poisoned ConcurrentCountersManager")
             .set_counter_label(counter_id, label)
+    }
+
+    pub fn set_counter_key(&self, counter_id: i32, key: &[u8]) -> Result<(), AgronaError> {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .set_counter_key(counter_id, key)
     }
 
     pub fn append_to_label(&self, counter_id: i32, suffix: &str) -> Result<(), AgronaError> {
@@ -829,7 +1043,8 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
 
 /// Off-heap 64-bit atomic counter handle matching `org.agrona.concurrent.status.AtomicCounter`.
 ///
-/// Note: `get()` and `set()` use `SeqCst` (`Volatile`), matching Java Agrona's `AtomicCounter`.
+/// Verifies alignment and bounds in `new()`, while `get()` and `set()` preserve Java `SeqCst`
+/// (`Volatile`) semantics without redundant per-access bounds checks.
 pub struct AtomicCounter<V: AtomicBuffer = UnsafeBuffer> {
     id: i32,
     value_offset: usize,
@@ -840,8 +1055,18 @@ pub struct AtomicCounter<V: AtomicBuffer = UnsafeBuffer> {
 
 impl<V: AtomicBuffer> AtomicCounter<V> {
     pub fn new(buffer: V, counter_id: i32) -> Result<Self, AgronaError> {
+        if counter_id < 0 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "counter_id must be >= 0: counter_id={counter_id}"
+            )));
+        }
+        buffer.verify_alignment()?;
+        buffer.assert_writable();
         let value_offset = CountersReader::<V, V>::counter_offset(counter_id);
-        if value_offset + SIZE_OF_LONG > buffer.capacity() {
+        if value_offset
+            .checked_add(SIZE_OF_LONG)
+            .map_or(true, |end| end > buffer.capacity())
+        {
             return Err(AgronaError::OutOfBounds(format!(
                 "counter_id={counter_id} value_offset={value_offset} out of bounds for capacity={}",
                 buffer.capacity()
@@ -854,6 +1079,12 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
             is_closed: AtomicBool::new(false),
             on_close: None,
         })
+    }
+
+    #[inline(always)]
+    fn atomic(&self) -> &AtomicI64 {
+        // SAFETY: `buffer` is 8-byte aligned and `value_offset` is 128-byte aligned inside bounds.
+        unsafe { &*(self.buffer.raw_ptr().add(self.value_offset) as *const AtomicI64) }
     }
 
     pub fn with_close_hook<F>(
@@ -875,6 +1106,11 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
     }
 
     #[inline]
+    pub fn value_offset(&self) -> usize {
+        self.value_offset
+    }
+
+    #[inline]
     pub fn buffer(&self) -> &V {
         &self.buffer
     }
@@ -890,32 +1126,37 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
 
     #[inline]
     pub fn get(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.value_offset)
+        self.atomic().load(Ordering::SeqCst)
     }
 
     #[inline]
     pub fn get_acquire(&self) -> i64 {
-        self.buffer.get_i64_acquire(self.value_offset)
+        self.atomic().load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn get_opaque(&self) -> i64 {
-        self.buffer.get_i64_opaque(self.value_offset)
+        self.atomic().load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn get_weak(&self) -> i64 {
-        self.buffer.get_i64_opaque(self.value_offset)
+        self.atomic().load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn get_plain(&self) -> i64 {
+        self.atomic().load(Ordering::Relaxed)
     }
 
     #[inline]
     pub fn set(&self, value: i64) {
-        self.buffer.put_i64_volatile(self.value_offset, value);
+        self.atomic().store(value, Ordering::SeqCst);
     }
 
     #[inline]
     pub fn set_release(&self, value: i64) {
-        self.buffer.put_i64_release(self.value_offset, value);
+        self.atomic().store(value, Ordering::Release);
     }
 
     #[inline]
@@ -925,7 +1166,7 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
 
     #[inline]
     pub fn set_opaque(&self, value: i64) {
-        self.buffer.put_i64_opaque(self.value_offset, value);
+        self.atomic().store(value, Ordering::Relaxed);
     }
 
     #[inline]
@@ -934,29 +1175,52 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
     }
 
     #[inline]
+    pub fn set_plain(&self, value: i64) {
+        self.atomic().store(value, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn increment(&self) -> i64 {
-        self.buffer.get_and_add_i64(self.value_offset, 1)
+        self.atomic().fetch_add(1, Ordering::AcqRel)
     }
 
     #[inline]
     pub fn decrement(&self) -> i64 {
-        self.buffer.get_and_add_i64(self.value_offset, -1)
+        self.atomic().fetch_sub(1, Ordering::AcqRel)
     }
 
     #[inline]
     pub fn get_and_add(&self, increment: i64) -> i64 {
-        self.buffer.get_and_add_i64(self.value_offset, increment)
+        self.atomic().fetch_add(increment, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub fn add_and_get(&self, increment: i64) -> i64 {
+        self.atomic()
+            .fetch_add(increment, Ordering::AcqRel)
+            .wrapping_add(increment)
     }
 
     #[inline]
     pub fn get_and_set(&self, value: i64) -> i64 {
-        self.buffer.get_and_set_i64(self.value_offset, value)
+        self.atomic().swap(value, Ordering::AcqRel)
     }
 
     #[inline]
     pub fn compare_and_set(&self, expected: i64, update: i64) -> bool {
-        self.buffer
-            .compare_and_set_i64(self.value_offset, expected, update)
+        self.atomic()
+            .compare_exchange(expected, update, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    #[inline]
+    pub fn compare_and_exchange(&self, expected: i64, update: i64) -> i64 {
+        match self
+            .atomic()
+            .compare_exchange(expected, update, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(v) | Err(v) => v,
+        }
     }
 
     #[inline]
@@ -970,6 +1234,11 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
     }
 
     #[inline]
+    pub fn increment_opaque(&self) -> i64 {
+        self.get_and_add_opaque(1)
+    }
+
+    #[inline]
     pub fn decrement_release(&self) -> i64 {
         self.get_and_add_release(-1)
     }
@@ -980,10 +1249,15 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
     }
 
     #[inline]
+    pub fn decrement_opaque(&self) -> i64 {
+        self.get_and_add_opaque(-1)
+    }
+
+    #[inline]
     pub fn get_and_add_release(&self, increment: i64) -> i64 {
-        let cur = self.buffer.get_i64_opaque(self.value_offset);
-        self.buffer
-            .put_i64_release(self.value_offset, cur.wrapping_add(increment));
+        let cur = self.atomic().load(Ordering::Relaxed);
+        self.atomic()
+            .store(cur.wrapping_add(increment), Ordering::Release);
         cur
     }
 
@@ -994,17 +1268,17 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
 
     #[inline]
     pub fn get_and_add_opaque(&self, increment: i64) -> i64 {
-        let cur = self.buffer.get_i64_opaque(self.value_offset);
-        self.buffer
-            .put_i64_opaque(self.value_offset, cur.wrapping_add(increment));
+        let cur = self.atomic().load(Ordering::Relaxed);
+        self.atomic()
+            .store(cur.wrapping_add(increment), Ordering::Relaxed);
         cur
     }
 
     #[inline]
     pub fn propose_max(&self, proposed: i64) -> bool {
-        let cur = self.buffer.get_i64_opaque(self.value_offset);
+        let cur = self.atomic().load(Ordering::Relaxed);
         if cur < proposed {
-            self.buffer.put_i64_opaque(self.value_offset, proposed);
+            self.atomic().store(proposed, Ordering::Relaxed);
             true
         } else {
             false
@@ -1012,10 +1286,15 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
     }
 
     #[inline]
+    pub fn propose_max_opaque(&self, proposed: i64) -> bool {
+        self.propose_max(proposed)
+    }
+
+    #[inline]
     pub fn propose_max_release(&self, proposed: i64) -> bool {
-        let cur = self.buffer.get_i64_opaque(self.value_offset);
+        let cur = self.atomic().load(Ordering::Relaxed);
         if cur < proposed {
-            self.buffer.put_i64_release(self.value_offset, proposed);
+            self.atomic().store(proposed, Ordering::Release);
             true
         } else {
             false
@@ -1030,7 +1309,7 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
     pub fn close(&self) {
         if self
             .is_closed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             if let Some(ref hook) = self.on_close {
@@ -1055,6 +1334,14 @@ pub trait ReadablePosition: Send + Sync {
     fn get_volatile(&self) -> i64;
     fn get_acquire(&self) -> i64;
     fn get_opaque(&self) -> i64;
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn close(&mut self) {}
 }
 
 /// Mutable stream/buffer position matching `org.agrona.concurrent.status.Position`.
@@ -1085,8 +1372,18 @@ pub struct UnsafeBufferPosition<V: AtomicBuffer = UnsafeBuffer> {
 
 impl<V: AtomicBuffer> UnsafeBufferPosition<V> {
     pub fn new(buffer: V, counter_id: i32) -> Result<Self, AgronaError> {
+        if counter_id < 0 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "counter_id must be >= 0: counter_id={counter_id}"
+            )));
+        }
+        buffer.verify_alignment()?;
+        buffer.assert_writable();
         let offset = CountersReader::<V, V>::counter_offset(counter_id);
-        if offset + SIZE_OF_LONG > buffer.capacity() {
+        if offset
+            .checked_add(SIZE_OF_LONG)
+            .map_or(true, |end| end > buffer.capacity())
+        {
             return Err(AgronaError::OutOfBounds(format!(
                 "counter_id={counter_id} offset={offset} out of bounds"
             )));
@@ -1098,6 +1395,12 @@ impl<V: AtomicBuffer> UnsafeBufferPosition<V> {
             is_closed: AtomicBool::new(false),
             on_close: None,
         })
+    }
+
+    #[inline(always)]
+    fn atomic(&self) -> &AtomicI64 {
+        // SAFETY: `buffer` is 8-byte aligned and `offset` is verified in `new()`.
+        unsafe { &*(self.buffer.raw_ptr().add(self.offset) as *const AtomicI64) }
     }
 
     pub fn with_close_hook<F>(
@@ -1113,10 +1416,25 @@ impl<V: AtomicBuffer> UnsafeBufferPosition<V> {
         Ok(p)
     }
 
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    #[inline]
+    pub fn buffer(&self) -> &V {
+        &self.buffer
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.is_closed.load(Ordering::Acquire)
+    }
+
     pub fn close(&self) {
         if self
             .is_closed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             if let Some(ref hook) = self.on_close {
@@ -1140,51 +1458,61 @@ impl<V: AtomicBuffer> ReadablePosition for UnsafeBufferPosition<V> {
 
     #[inline]
     fn get(&self) -> i64 {
-        self.buffer.get_i64_opaque(self.offset)
+        self.atomic().load(Ordering::Relaxed)
     }
 
     #[inline]
     fn get_volatile(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.offset)
+        self.atomic().load(Ordering::SeqCst)
     }
 
     #[inline]
     fn get_acquire(&self) -> i64 {
-        self.buffer.get_i64_acquire(self.offset)
+        self.atomic().load(Ordering::Acquire)
     }
 
     #[inline]
     fn get_opaque(&self) -> i64 {
-        self.buffer.get_i64_opaque(self.offset)
+        self.atomic().load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        UnsafeBufferPosition::is_closed(self)
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        UnsafeBufferPosition::close(self);
     }
 }
 
 impl<V: AtomicBuffer> Position for UnsafeBufferPosition<V> {
     #[inline]
     fn set(&self, value: i64) {
-        self.buffer.put_i64_opaque(self.offset, value);
+        self.atomic().store(value, Ordering::Relaxed);
     }
 
     #[inline]
     fn set_release(&self, value: i64) {
-        self.buffer.put_i64_release(self.offset, value);
+        self.atomic().store(value, Ordering::Release);
     }
 
     #[inline]
     fn set_volatile(&self, value: i64) {
-        self.buffer.put_i64_volatile(self.offset, value);
+        self.atomic().store(value, Ordering::SeqCst);
     }
 
     #[inline]
     fn set_opaque(&self, value: i64) {
-        self.buffer.put_i64_opaque(self.offset, value);
+        self.atomic().store(value, Ordering::Relaxed);
     }
 
     #[inline]
     fn propose_max(&self, proposed: i64) -> bool {
-        let cur = self.buffer.get_i64_opaque(self.offset);
+        let cur = self.atomic().load(Ordering::Relaxed);
         if cur < proposed {
-            self.buffer.put_i64_opaque(self.offset, proposed);
+            self.atomic().store(proposed, Ordering::Relaxed);
             true
         } else {
             false
@@ -1193,9 +1521,9 @@ impl<V: AtomicBuffer> Position for UnsafeBufferPosition<V> {
 
     #[inline]
     fn propose_max_release(&self, proposed: i64) -> bool {
-        let cur = self.buffer.get_i64_opaque(self.offset);
+        let cur = self.atomic().load(Ordering::Relaxed);
         if cur < proposed {
-            self.buffer.put_i64_release(self.offset, proposed);
+            self.atomic().store(proposed, Ordering::Release);
             true
         } else {
             false
@@ -1213,6 +1541,7 @@ impl<V: AtomicBuffer> Position for UnsafeBufferPosition<V> {
 pub struct AtomicLongPosition {
     id: i32,
     value: AtomicI64,
+    is_closed: AtomicBool,
 }
 
 impl AtomicLongPosition {
@@ -1224,7 +1553,18 @@ impl AtomicLongPosition {
         Self {
             id,
             value: AtomicI64::new(initial_value),
+            is_closed: AtomicBool::new(false),
         }
+    }
+
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.is_closed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn close(&self) {
+        self.is_closed.store(true, Ordering::Release);
     }
 }
 
@@ -1242,7 +1582,7 @@ impl ReadablePosition for AtomicLongPosition {
 
     #[inline]
     fn get(&self) -> i64 {
-        self.value.load(Ordering::SeqCst)
+        self.value.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -1259,12 +1599,22 @@ impl ReadablePosition for AtomicLongPosition {
     fn get_opaque(&self) -> i64 {
         self.value.load(Ordering::Relaxed)
     }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        AtomicLongPosition::is_closed(self)
+    }
+
+    #[inline]
+    fn close(&mut self) {
+        AtomicLongPosition::close(self);
+    }
 }
 
 impl Position for AtomicLongPosition {
     #[inline]
     fn set(&self, value: i64) {
-        self.value.store(value, Ordering::SeqCst);
+        self.value.store(value, Ordering::Relaxed);
     }
 
     #[inline]
@@ -1284,12 +1634,17 @@ impl Position for AtomicLongPosition {
 
     #[inline]
     fn propose_max(&self, proposed: i64) -> bool {
-        self.propose_max_release(proposed)
+        if self.value.load(Ordering::Relaxed) < proposed {
+            self.value.store(proposed, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
     fn propose_max_release(&self, proposed: i64) -> bool {
-        if self.value.load(Ordering::SeqCst) < proposed {
+        if self.value.load(Ordering::Relaxed) < proposed {
             self.value.store(proposed, Ordering::Release);
             true
         } else {
@@ -1299,7 +1654,7 @@ impl Position for AtomicLongPosition {
 
     #[inline]
     fn propose_max_opaque(&self, proposed: i64) -> bool {
-        if self.value.load(Ordering::SeqCst) < proposed {
+        if self.value.load(Ordering::Relaxed) < proposed {
             self.value.store(proposed, Ordering::Relaxed);
             true
         } else {
@@ -1365,8 +1720,18 @@ pub struct UnsafeBufferStatusIndicator<V: AtomicBuffer = UnsafeBuffer> {
 
 impl<V: AtomicBuffer> UnsafeBufferStatusIndicator<V> {
     pub fn new(buffer: V, counter_id: i32) -> Result<Self, AgronaError> {
+        if counter_id < 0 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "counter_id must be >= 0: counter_id={counter_id}"
+            )));
+        }
+        buffer.verify_alignment()?;
+        buffer.assert_writable();
         let offset = CountersReader::<V, V>::counter_offset(counter_id);
-        if offset + SIZE_OF_LONG > buffer.capacity() {
+        if offset
+            .checked_add(SIZE_OF_LONG)
+            .map_or(true, |end| end > buffer.capacity())
+        {
             return Err(AgronaError::OutOfBounds(format!(
                 "counter_id={counter_id} offset={offset} out of bounds"
             )));
@@ -1376,6 +1741,22 @@ impl<V: AtomicBuffer> UnsafeBufferStatusIndicator<V> {
             offset,
             buffer,
         })
+    }
+
+    #[inline(always)]
+    fn atomic(&self) -> &AtomicI64 {
+        // SAFETY: `buffer` is 8-byte aligned and `offset` is verified in `new()`.
+        unsafe { &*(self.buffer.raw_ptr().add(self.offset) as *const AtomicI64) }
+    }
+
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    #[inline]
+    pub fn buffer(&self) -> &V {
+        &self.buffer
     }
 }
 
@@ -1387,33 +1768,33 @@ impl<V: AtomicBuffer> StatusIndicatorReader for UnsafeBufferStatusIndicator<V> {
 
     #[inline]
     fn get_volatile(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.offset)
+        self.atomic().load(Ordering::SeqCst)
     }
 
     #[inline]
     fn get_acquire(&self) -> i64 {
-        self.buffer.get_i64_acquire(self.offset)
+        self.atomic().load(Ordering::Acquire)
     }
 
     #[inline]
     fn get_opaque(&self) -> i64 {
-        self.buffer.get_i64_opaque(self.offset)
+        self.atomic().load(Ordering::Relaxed)
     }
 }
 
 impl<V: AtomicBuffer> StatusIndicator for UnsafeBufferStatusIndicator<V> {
     #[inline]
     fn set_volatile(&self, value: i64) {
-        self.buffer.put_i64_volatile(self.offset, value);
+        self.atomic().store(value, Ordering::SeqCst);
     }
 
     #[inline]
     fn set_release(&self, value: i64) {
-        self.buffer.put_i64_release(self.offset, value);
+        self.atomic().store(value, Ordering::Release);
     }
 
     #[inline]
     fn set_opaque(&self, value: i64) {
-        self.buffer.put_i64_opaque(self.offset, value);
+        self.atomic().store(value, Ordering::Relaxed);
     }
 }

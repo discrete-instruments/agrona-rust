@@ -15,10 +15,13 @@ impl BroadcastBufferDescriptor {
     pub const LATEST_COUNTER_OFFSET: usize = Self::TAIL_COUNTER_OFFSET + SIZE_OF_LONG; // 16
     pub const TRAILER_LENGTH: usize = CACHE_LINE_LENGTH * 2; // 128
 
+    pub const MAX_CAPACITY: usize = 1 << 30;
+
     pub fn check_capacity(data_capacity: usize) -> Result<(), AgronaError> {
-        if !BitUtil::is_power_of_two_usize(data_capacity) {
+        if !BitUtil::is_power_of_two_usize(data_capacity) || data_capacity > Self::MAX_CAPACITY {
             return Err(AgronaError::InvalidState(format!(
-                "capacity must be a positive power of 2: data_capacity={data_capacity}"
+                "capacity must be a positive power of 2 <= {}: data_capacity={data_capacity}",
+                Self::MAX_CAPACITY
             )));
         }
         Ok(())
@@ -34,6 +37,21 @@ impl RecordDescriptor {
     pub const TYPE_OFFSET: usize = Self::LENGTH_OFFSET + SIZE_OF_INT; // 4
     pub const HEADER_LENGTH: usize = Self::TYPE_OFFSET + SIZE_OF_INT; // 8
     pub const RECORD_ALIGNMENT: usize = Self::HEADER_LENGTH; // 8
+
+    #[inline(always)]
+    pub const fn length_offset(record_offset: usize) -> usize {
+        record_offset + Self::LENGTH_OFFSET
+    }
+
+    #[inline(always)]
+    pub const fn type_offset(record_offset: usize) -> usize {
+        record_offset + Self::TYPE_OFFSET
+    }
+
+    #[inline(always)]
+    pub const fn msg_offset(record_offset: usize) -> usize {
+        record_offset + Self::HEADER_LENGTH
+    }
 
     #[inline]
     pub const fn calculate_max_message_length(capacity: usize) -> usize {
@@ -65,6 +83,7 @@ pub struct BroadcastTransmitter<B: AtomicBuffer = UnsafeBuffer> {
 impl<B: AtomicBuffer> BroadcastTransmitter<B> {
     pub fn new(buffer: B) -> Result<Self, AgronaError> {
         buffer.verify_alignment()?;
+        buffer.assert_writable();
         if buffer.capacity() < BroadcastBufferDescriptor::TRAILER_LENGTH + 8 {
             return Err(AgronaError::InvalidState(format!(
                 "buffer capacity={} too small for broadcast trailer",
@@ -101,8 +120,34 @@ impl<B: AtomicBuffer> BroadcastTransmitter<B> {
     }
 
     pub fn transmit(&mut self, msg_type_id: i32, src: &[u8]) -> Result<(), AgronaError> {
+        self.transmit_impl(msg_type_id, src.len(), |buf, dst_offset| {
+            buf.put_bytes_relaxed(dst_offset, src);
+        })
+    }
+
+    pub fn transmit_buffer(
+        &mut self,
+        msg_type_id: i32,
+        src: &dyn crate::buffer::DirectBuffer,
+        src_index: usize,
+        length: usize,
+    ) -> Result<(), AgronaError> {
+        src.bounds_check(src_index, length);
+        let bytes = &src.as_slice()[src_index..src_index + length];
+        self.transmit(msg_type_id, bytes)
+    }
+
+    #[inline]
+    fn transmit_impl<F>(
+        &mut self,
+        msg_type_id: i32,
+        length: usize,
+        write_payload: F,
+    ) -> Result<(), AgronaError>
+    where
+        F: FnOnce(&mut B, usize),
+    {
         RecordDescriptor::check_type_id(msg_type_id)?;
-        let length = src.len();
         if length > self.max_msg_length {
             return Err(AgronaError::InvalidArgument(format!(
                 "encoded message exceeds maxMsgLength={}: length={length}",
@@ -128,11 +173,10 @@ impl<B: AtomicBuffer> BroadcastTransmitter<B> {
         }
 
         self.buffer
-            .put_i32_opaque(record_offset + RecordDescriptor::LENGTH_OFFSET, record_length as i32);
+            .put_i32_opaque(RecordDescriptor::length_offset(record_offset), record_length as i32);
         self.buffer
-            .put_i32_opaque(record_offset + RecordDescriptor::TYPE_OFFSET, msg_type_id);
-        self.buffer
-            .put_bytes_relaxed(record_offset + RecordDescriptor::HEADER_LENGTH, src);
+            .put_i32_opaque(RecordDescriptor::type_offset(record_offset), msg_type_id);
+        write_payload(&mut self.buffer, RecordDescriptor::msg_offset(record_offset));
 
         self.buffer
             .put_i64_release(self.latest_counter_index, current_tail);
@@ -148,8 +192,8 @@ impl<B: AtomicBuffer> BroadcastTransmitter<B> {
     fn signal_tail_intent(&self, new_tail: i64) {
         self.buffer
             .put_i64_release(self.tail_intent_counter_index, new_tail);
-        // Full fence ensures subsequent relaxed stores cannot reorder before `tail_intent`.
-        fence(Ordering::SeqCst);
+        // Ordered fence ensures subsequent relaxed record writes cannot reorder before `tail_intent`.
+        fence(Ordering::Release);
     }
 
     #[inline]
@@ -181,6 +225,7 @@ pub struct BroadcastReceiver<B: AtomicBuffer = UnsafeBuffer> {
 impl<B: AtomicBuffer> BroadcastReceiver<B> {
     pub fn new(buffer: B) -> Result<Self, AgronaError> {
         buffer.verify_alignment()?;
+        buffer.assert_writable();
         if buffer.capacity() < BroadcastBufferDescriptor::TRAILER_LENGTH + 8 {
             return Err(AgronaError::InvalidState(format!(
                 "buffer capacity={} too small for broadcast trailer",
@@ -248,13 +293,13 @@ impl<B: AtomicBuffer> BroadcastReceiver<B> {
 
     #[inline]
     fn validate_cursor(&self, cursor: i64) -> bool {
-        fence(Ordering::Acquire);
         (cursor + self.capacity as i64)
             > self.buffer.get_i64_volatile(self.tail_intent_counter_index)
     }
 
     #[inline]
     pub fn validate(&self) -> bool {
+        fence(Ordering::Acquire);
         self.validate_cursor(self.cursor)
     }
 
@@ -273,17 +318,23 @@ impl<B: AtomicBuffer> BroadcastReceiver<B> {
             }
 
             self.cursor = cursor;
-            let rec_len = self
+            let raw_len = self
                 .buffer
-                .get_i32_opaque(record_offset + RecordDescriptor::LENGTH_OFFSET)
-                .max(0) as usize;
+                .get_i32_opaque(RecordDescriptor::length_offset(record_offset));
+            if raw_len <= 0 {
+                // Torn or invalid header: let subsequent `validate()` report lapping.
+                self.record_offset = record_offset;
+                self.next_record = cursor;
+                return true;
+            }
+            let rec_len = raw_len as usize;
             self.next_record =
                 cursor + BitUtil::align_usize(rec_len, RecordDescriptor::RECORD_ALIGNMENT) as i64;
 
             if RecordDescriptor::PADDING_MSG_TYPE_ID
                 == self
                     .buffer
-                    .get_i32_opaque(record_offset + RecordDescriptor::TYPE_OFFSET)
+                    .get_i32_opaque(RecordDescriptor::type_offset(record_offset))
             {
                 record_offset = 0;
                 self.cursor = self.next_record;
@@ -321,6 +372,22 @@ impl<B: AtomicBuffer> CopyBroadcastReceiver<B, AlignedBuffer> {
             receiver,
             scratch_buffer: AlignedBuffer::new(Self::SCRATCH_BUFFER_LENGTH),
         }
+    }
+
+    pub fn with_scratch_length(
+        receiver: BroadcastReceiver<B>,
+        scratch_length: usize,
+    ) -> Result<Self, AgronaError> {
+        if scratch_length < receiver.capacity() / 8 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "scratch_length={scratch_length} < max_msg_length={}",
+                receiver.capacity() / 8
+            )));
+        }
+        Ok(Self {
+            receiver,
+            scratch_buffer: AlignedBuffer::new(scratch_length),
+        })
     }
 }
 

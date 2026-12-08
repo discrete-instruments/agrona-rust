@@ -99,17 +99,22 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
             self.contains_missing_value = true;
             return !old;
         }
-        let mask = self.mask();
+        let mut mask = self.mask();
         let mut index = value.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `values.len() - 1`.
             let entry = unsafe { *self.values.get_unchecked(index) };
             if entry == T::ZERO {
+                if self.size_of_array_values + 1 > self.resize_threshold {
+                    self.increase_capacity();
+                    mask = self.mask();
+                    index = value.hash_masked(mask);
+                    while unsafe { *self.values.get_unchecked(index) } != T::ZERO {
+                        index = (index + 1) & mask;
+                    }
+                }
                 unsafe { *self.values.get_unchecked_mut(index) = value };
                 self.size_of_array_values += 1;
-                if self.size_of_array_values > self.resize_threshold {
-                    self.increase_capacity();
-                }
                 return true;
             }
             if entry == value {
@@ -156,9 +161,7 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
                 break;
             }
             let hash = entry.hash_masked(mask);
-            if (index < hash && (hash <= delete_index || delete_index <= index))
-                || (hash <= delete_index && delete_index <= index)
-            {
+            if (delete_index.wrapping_sub(hash) & mask) < (index.wrapping_sub(hash) & mask) {
                 unsafe {
                     *self.values.get_unchecked_mut(delete_index) = entry;
                     *self.values.get_unchecked_mut(index) = T::ZERO;
@@ -176,13 +179,32 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
         self.contains_missing_value = false;
     }
 
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.size_of_array_values.saturating_add(additional);
+        if needed > self.resize_threshold {
+            let ideal = ((needed as f64) / (self.load_factor as f64)).ceil() as usize;
+            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
+                ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
+            )
+            .expect("capacity overflow");
+            while ((new_cap as f32 * self.load_factor) as usize) < needed {
+                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+            }
+            if new_cap > self.values.len() {
+                self.rehash(new_cap);
+            }
+        }
+    }
+
     pub fn compact(&mut self) {
-        let ideal = ((self.size_of_array_values as f64) * (1.0_f64 / self.load_factor as f64))
-            .round() as usize;
-        let new_cap = BitUtil::find_next_positive_power_of_two_usize(
+        let ideal = ((self.size_of_array_values as f64) / (self.load_factor as f64)).ceil() as usize;
+        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
             ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
         )
         .expect("capacity overflow");
+        while ((new_cap as f32 * self.load_factor) as usize) < self.size_of_array_values {
+            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+        }
         if new_cap < self.values.len() {
             self.rehash(new_cap);
         }
@@ -263,6 +285,25 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
 
     pub fn retain_all(&mut self, other: &Self) -> bool {
         self.retain(|v| other.contains(v))
+    }
+
+    #[inline]
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.len() <= other.len() && other.contains_all(self)
+    }
+
+    #[inline]
+    pub fn is_superset(&self, other: &Self) -> bool {
+        other.is_subset(self)
+    }
+
+    #[inline]
+    pub fn is_disjoint(&self, other: &Self) -> bool {
+        if self.len() <= other.len() {
+            self.iter().all(|v| !other.contains(v))
+        } else {
+            other.iter().all(|v| !self.contains(v))
+        }
     }
 
     /// Computes one-sided set difference `self \ other`, returning `None` if empty.
@@ -387,3 +428,41 @@ impl<T: PrimitiveInt> Iterator for PrimHashSetIter<'_, T> {
 }
 
 impl<T: PrimitiveInt> ExactSizeIterator for PrimHashSetIter<'_, T> {}
+
+impl<T: PrimitiveInt> FromIterator<T> for PrimitiveHashSet<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut set = Self::new();
+        if lower > 0 {
+            set.reserve(lower);
+        }
+        for item in iter {
+            set.add(item);
+        }
+        set
+    }
+}
+
+impl<T: PrimitiveInt> Extend<T> for PrimitiveHashSet<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.reserve(lower);
+        }
+        for item in iter {
+            self.add(item);
+        }
+    }
+}
+
+impl<'a, T: PrimitiveInt> IntoIterator for &'a PrimitiveHashSet<T> {
+    type Item = T;
+    type IntoIter = PrimHashSetIter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}

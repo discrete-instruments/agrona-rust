@@ -76,6 +76,36 @@ impl BitSet {
     }
 
     #[inline]
+    pub fn word_len(&self) -> usize {
+        self.words.len()
+    }
+
+    #[inline]
+    pub fn is_all_clear(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
+    /// Pops and clears the lowest set bit at or after word `*word_cursor`.
+    #[inline]
+    pub fn take_next_one(&mut self, word_cursor: &mut usize) -> Option<usize> {
+        while *word_cursor < self.words.len() {
+            let w = unsafe { *self.words.get_unchecked(*word_cursor) };
+            if w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                unsafe { *self.words.get_unchecked_mut(*word_cursor) = w & (w - 1) };
+                return Some((*word_cursor << 6) + tz);
+            }
+            *word_cursor += 1;
+        }
+        None
+    }
+
+    #[inline]
     pub fn iter_ones(&self) -> BitSetOnesIter<'_> {
         let current_word = self.words.first().copied().unwrap_or(0);
         BitSetOnesIter {

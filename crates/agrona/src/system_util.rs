@@ -48,6 +48,16 @@ impl SystemUtil {
     }
 
     #[inline]
+    pub fn is_freebsd() -> bool {
+        cfg!(target_os = "freebsd")
+    }
+
+    #[inline]
+    pub fn is_unix() -> bool {
+        cfg!(unix)
+    }
+
+    #[inline]
     pub fn is_x64_arch() -> bool {
         matches!(std::env::consts::ARCH, "x86_64" | "amd64" | "x64")
     }

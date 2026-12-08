@@ -1,10 +1,10 @@
 use core::fmt;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use core::time::Duration;
 use std::error::Error;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread::{self, JoinHandle, Thread};
 
 use crate::concurrent::affinity::ThreadAffinity;
 use crate::concurrent::idle_strategy::IdleStrategy;
@@ -196,6 +196,7 @@ struct RunnerShared {
 /// (including commit #413 `is_closed` set after `on_close()`).
 pub struct AgentRunner {
     role_name: String,
+    thread: Thread,
     shared: Arc<RunnerShared>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
@@ -224,7 +225,31 @@ impl AgentRunner {
     }
 
     pub fn start_with_affinity<A, I>(
-        mut agent: A,
+        agent: A,
+        idle_strategy: I,
+        error_handler: Arc<dyn ErrorHandler>,
+        error_counter: Option<Arc<AtomicCounter>>,
+        thread_affinity: i32,
+    ) -> Result<Self, AgronaError>
+    where
+        A: Agent + Send + 'static,
+        I: IdleStrategy + Send + 'static,
+    {
+        let role_name = agent.role_name().to_string();
+        Self::start_with_builder(
+            thread::Builder::new().name(role_name),
+            agent,
+            idle_strategy,
+            error_handler,
+            error_counter,
+            thread_affinity,
+        )
+    }
+
+    /// Spawns the agent using a caller-customized [`thread::Builder`].
+    pub fn start_with_builder<A, I>(
+        builder: thread::Builder,
+        agent: A,
         mut idle_strategy: I,
         error_handler: Arc<dyn ErrorHandler>,
         error_counter: Option<Arc<AtomicCounter>>,
@@ -243,70 +268,96 @@ impl AgentRunner {
         });
         let shared_thread = Arc::clone(&shared);
 
-        let handle = thread::Builder::new()
-            .name(role_name.clone())
-            .spawn(move || {
-                struct CloseNotify<'a>(&'a RunnerShared);
-                impl Drop for CloseNotify<'_> {
-                    fn drop(&mut self) {
-                        self.0.is_closed.store(true, Ordering::Release);
-                        let mut done = self.0.done_lock.lock().expect("poisoned done_lock");
-                        *done = true;
-                        self.0.done_cv.notify_all();
+        let handle = builder.spawn(move || {
+            // Drop order of locals ensures `OnCloseGuard` runs `agent.on_close()` BEFORE
+            // `CloseNotify` sets `is_closed = true` and notifies waiters, even on panic unwind.
+            struct CloseNotify<'a>(&'a RunnerShared);
+            impl Drop for CloseNotify<'_> {
+                fn drop(&mut self) {
+                    self.0.is_running.store(false, Ordering::Release);
+                    self.0.is_closed.store(true, Ordering::Release);
+                    let mut done = self.0.done_lock.lock().expect("poisoned done_lock");
+                    *done = true;
+                    self.0.done_cv.notify_all();
+                }
+            }
+
+            struct OnCloseGuard<A: Agent> {
+                agent: A,
+                error_handler: Arc<dyn ErrorHandler>,
+            }
+            impl<A: Agent> Drop for OnCloseGuard<A> {
+                fn drop(&mut self) {
+                    if let Err(err) = self.agent.on_close() {
+                        self.error_handler.on_error(&err);
                     }
                 }
+            }
 
-                let _notify = CloseNotify(&shared_thread);
-                let mut started_ok = true;
+            let _notify = CloseNotify(&shared_thread);
+            let mut guard = OnCloseGuard {
+                agent,
+                error_handler: Arc::clone(&error_handler),
+            };
+            let mut started_ok = true;
 
-                if let Err(err) = agent.on_start() {
+            if let Err(err) = guard.agent.on_start() {
+                started_ok = false;
+                shared_thread.is_running.store(false, Ordering::Release);
+                error_handler.on_error(&err);
+            } else if thread_affinity != ThreadAffinity::NO_AFFINITY {
+                if let Err(err) =
+                    ThreadAffinity::set_affinity(ThreadAffinity::CURRENT_THREAD, &[thread_affinity])
+                {
                     started_ok = false;
                     shared_thread.is_running.store(false, Ordering::Release);
                     error_handler.on_error(&err);
-                } else if thread_affinity != ThreadAffinity::NO_AFFINITY {
-                    if let Err(err) =
-                        ThreadAffinity::set_affinity(ThreadAffinity::CURRENT_THREAD, &[thread_affinity])
-                    {
-                        error_handler.on_error(&err);
-                    }
                 }
+            }
 
-                if started_ok {
-                    while shared_thread.is_running.load(Ordering::Acquire) {
-                        match agent.do_work() {
-                            Ok(work_count) => idle_strategy.idle(work_count),
-                            Err(AgentError::Termination { expected, message }) => {
-                                shared_thread.is_running.store(false, Ordering::Release);
-                                if !expected {
-                                    let err = AgentError::termination(false, message);
-                                    error_handler.on_error(&err);
-                                }
-                            }
-                            Err(err) => {
-                                if shared_thread.is_running.load(Ordering::Acquire) {
-                                    if let Some(ref counter) = error_counter {
-                                        if !counter.is_closed() {
-                                            counter.increment();
-                                        }
-                                    }
-                                }
+            if started_ok {
+                while shared_thread.is_running.load(Ordering::Acquire) {
+                    match guard.agent.do_work() {
+                        Ok(work_count) => idle_strategy.idle(work_count),
+                        Err(AgentError::Termination { expected, message }) => {
+                            shared_thread.is_running.store(false, Ordering::Release);
+                            if !expected {
+                                let err = AgentError::termination(false, message);
                                 error_handler.on_error(&err);
                             }
                         }
+                        Err(err) => {
+                            if shared_thread.is_running.load(Ordering::Acquire) {
+                                if let Some(ref counter) = error_counter {
+                                    if !counter.is_closed() {
+                                        counter.increment();
+                                    }
+                                }
+                            }
+                            error_handler.on_error(&err);
+                        }
                     }
                 }
+            }
+        })?;
 
-                // Commit #413: `is_closed` is set in `CloseNotify::drop` AFTER `on_close()`.
-                if let Err(err) = agent.on_close() {
-                    error_handler.on_error(&err);
-                }
-            })?;
-
+        let thread = handle.thread().clone();
         Ok(Self {
             role_name,
+            thread,
             shared,
             handle: Mutex::new(Some(handle)),
         })
+    }
+
+    #[inline]
+    pub fn thread(&self) -> &Thread {
+        &self.thread
+    }
+
+    #[inline]
+    pub fn unpark(&self) {
+        self.thread.unpark();
     }
 
     #[inline]
@@ -327,6 +378,7 @@ impl AgentRunner {
     #[inline]
     pub fn signal_stop(&self) {
         self.shared.is_running.store(false, Ordering::Release);
+        self.thread.unpark();
     }
 
     pub fn close(&self) {
@@ -339,13 +391,14 @@ impl AgentRunner {
     }
 
     pub fn close_with_timeout<F: FnMut()>(&self, retry_timeout: Duration, mut on_retry: F) {
+        self.shared.is_running.store(false, Ordering::Release);
+        self.thread.unpark();
         if self.shared.is_closed.load(Ordering::Acquire) {
             if let Some(h) = self.handle.lock().expect("poisoned handle").take() {
                 let _ = h.join();
             }
             return;
         }
-        self.shared.is_running.store(false, Ordering::Release);
         {
             let mut guard = self.shared.done_lock.lock().expect("poisoned done_lock");
             while !*guard {
@@ -475,40 +528,33 @@ struct TaggedAgent {
     agent: Box<dyn Agent + Send>,
 }
 
-/// Composite agent supporting thread-safe dynamic add/remove of sub-agents via single-slot
-/// atomic handoff, matching `org.agrona.concurrent.DynamicCompositeAgent`.
-pub struct DynamicCompositeAgent {
-    role_name: String,
-    status_atomic: core::sync::atomic::AtomicU8,
+struct DynamicControllerInner {
+    status_atomic: AtomicU8,
     next_id: AtomicU64,
     pending_add: AtomicPtr<TaggedAgent>,
     pending_remove: AtomicU64,
-    agents: Vec<TaggedAgent>,
-    agent_index: usize,
 }
 
-impl DynamicCompositeAgent {
-    pub fn new(role_name: impl Into<String>, agents: Vec<Box<dyn Agent + Send>>) -> Self {
-        let mut tagged = Vec::with_capacity(agents.len());
-        let mut next_id = 1u64;
-        for agent in agents {
-            tagged.push(TaggedAgent { id: next_id, agent });
-            next_id += 1;
-        }
-        Self {
-            role_name: role_name.into(),
-            status_atomic: core::sync::atomic::AtomicU8::new(0),
-            next_id: AtomicU64::new(next_id),
-            pending_add: AtomicPtr::new(ptr::null_mut()),
-            pending_remove: AtomicU64::new(0),
-            agents: tagged,
-            agent_index: 0,
+impl Drop for DynamicControllerInner {
+    fn drop(&mut self) {
+        let raw = self.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !raw.is_null() {
+            unsafe { drop(Box::from_raw(raw)) };
         }
     }
+}
 
+/// Thread-safe handle for adding/removing sub-agents on a [`DynamicCompositeAgent`] even while
+/// it is owned by an [`AgentRunner`].
+#[derive(Clone)]
+pub struct DynamicCompositeAgentController {
+    shared: Arc<DynamicControllerInner>,
+}
+
+impl DynamicCompositeAgentController {
     #[inline]
     pub fn status(&self) -> DynamicAgentStatus {
-        match self.status_atomic.load(Ordering::Acquire) {
+        match self.shared.status_atomic.load(Ordering::Acquire) {
             0 => DynamicAgentStatus::Init,
             1 => DynamicAgentStatus::Active,
             _ => DynamicAgentStatus::Closed,
@@ -522,16 +568,26 @@ impl DynamicCompositeAgent {
                 "add called when not active".to_string(),
             ));
         }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
         let raw = Box::into_raw(Box::new(TaggedAgent { id, agent }));
         if self
+            .shared
             .pending_add
-            .compare_exchange(ptr::null_mut(), raw, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            // Close TOCTOU check: reclaim if `on_close()` transitioned status concurrently.
+            if self.status() != DynamicAgentStatus::Active {
+                let reclaimed = self.shared.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
+                if !reclaimed.is_null() {
+                    unsafe { drop(Box::from_raw(reclaimed)) };
+                }
+                return Err(AgronaError::InvalidState(
+                    "add raced with agent close".to_string(),
+                ));
+            }
             Ok(Some(AgentId(id)))
         } else {
-            // SAFETY: CAS failed so `raw` was never published.
             unsafe { drop(Box::from_raw(raw)) };
             Ok(None)
         }
@@ -543,7 +599,7 @@ impl DynamicCompositeAgent {
                 "agent is not active".to_string(),
             ));
         }
-        Ok(self.pending_add.load(Ordering::Acquire).is_null())
+        Ok(self.shared.pending_add.load(Ordering::Acquire).is_null())
     }
 
     /// Attempts to schedule removal of the sub-agent identified by `id`.
@@ -554,8 +610,9 @@ impl DynamicCompositeAgent {
             ));
         }
         Ok(self
+            .shared
             .pending_remove
-            .compare_exchange(0, id.0, Ordering::SeqCst, Ordering::SeqCst)
+            .compare_exchange(0, id.0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok())
     }
 
@@ -565,11 +622,92 @@ impl DynamicCompositeAgent {
                 "agent is not active".to_string(),
             ));
         }
-        Ok(self.pending_remove.load(Ordering::Acquire) == 0)
+        Ok(self.shared.pending_remove.load(Ordering::Acquire) == 0)
+    }
+}
+
+/// Composite agent supporting thread-safe dynamic add/remove of sub-agents via single-slot
+/// atomic handoff, matching `org.agrona.concurrent.DynamicCompositeAgent`.
+pub struct DynamicCompositeAgent {
+    role_name: String,
+    shared: Arc<DynamicControllerInner>,
+    agents: Vec<TaggedAgent>,
+    agent_index: usize,
+}
+
+impl DynamicCompositeAgent {
+    pub fn empty(role_name: impl Into<String>) -> Self {
+        Self::new(role_name, Vec::new())
+    }
+
+    pub fn new(role_name: impl Into<String>, agents: Vec<Box<dyn Agent + Send>>) -> Self {
+        let mut tagged = Vec::with_capacity(agents.len());
+        let mut next_id = 1u64;
+        for agent in agents {
+            tagged.push(TaggedAgent { id: next_id, agent });
+            next_id += 1;
+        }
+        Self {
+            role_name: role_name.into(),
+            shared: Arc::new(DynamicControllerInner {
+                status_atomic: AtomicU8::new(0),
+                next_id: AtomicU64::new(next_id),
+                pending_add: AtomicPtr::new(ptr::null_mut()),
+                pending_remove: AtomicU64::new(0),
+            }),
+            agents: tagged,
+            agent_index: 0,
+        }
+    }
+
+    #[inline]
+    pub fn controller(&self) -> DynamicCompositeAgentController {
+        DynamicCompositeAgentController {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
+    #[inline]
+    pub fn initial_agent_ids(&self) -> Vec<AgentId> {
+        self.agents.iter().map(|a| AgentId(a.id)).collect()
+    }
+
+    #[inline]
+    pub fn status(&self) -> DynamicAgentStatus {
+        match self.shared.status_atomic.load(Ordering::Acquire) {
+            0 => DynamicAgentStatus::Init,
+            1 => DynamicAgentStatus::Active,
+            _ => DynamicAgentStatus::Closed,
+        }
+    }
+
+    /// Attempts to schedule `agent` to be added on the next [`Agent::do_work`] cycle.
+    #[inline]
+    pub fn try_add(&self, agent: Box<dyn Agent + Send>) -> Result<Option<AgentId>, AgronaError> {
+        self.controller().try_add(agent)
+    }
+
+    #[inline]
+    pub fn has_add_agent_completed(&self) -> Result<bool, AgronaError> {
+        self.controller().has_add_agent_completed()
+    }
+
+    /// Attempts to schedule removal of the sub-agent identified by `id`.
+    #[inline]
+    pub fn try_remove(&self, id: AgentId) -> Result<bool, AgronaError> {
+        self.controller().try_remove(id)
+    }
+
+    #[inline]
+    pub fn has_remove_agent_completed(&self) -> Result<bool, AgronaError> {
+        self.controller().has_remove_agent_completed()
     }
 
     fn process_pending_add(&mut self) -> Result<(), AgentError> {
-        let raw = self.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
+        let raw = self
+            .shared
+            .pending_add
+            .swap(ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {
             let mut tagged = unsafe { *Box::from_raw(raw) };
             if let Err(err) = tagged.agent.on_start() {
@@ -582,7 +720,7 @@ impl DynamicCompositeAgent {
     }
 
     fn process_pending_remove(&mut self) -> Result<(), AgentError> {
-        let id = self.pending_remove.swap(0, Ordering::AcqRel);
+        let id = self.shared.pending_remove.swap(0, Ordering::AcqRel);
         if id != 0 {
             if let Some(pos) = self.agents.iter().position(|a| a.id == id) {
                 let mut tagged = self.agents.remove(pos);
@@ -601,7 +739,7 @@ impl Agent for DynamicCompositeAgent {
         for tagged in &mut self.agents {
             tagged.agent.on_start()?;
         }
-        self.status_atomic.store(1, Ordering::Release);
+        self.shared.status_atomic.store(1, Ordering::Release);
         Ok(())
     }
 
@@ -620,9 +758,12 @@ impl Agent for DynamicCompositeAgent {
     }
 
     fn on_close(&mut self) -> Result<(), AgentError> {
-        self.status_atomic.store(2, Ordering::Release);
+        self.shared.status_atomic.store(2, Ordering::Release);
 
-        let raw = self.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
+        let raw = self
+            .shared
+            .pending_add
+            .swap(ptr::null_mut(), Ordering::AcqRel);
         if !raw.is_null() {
             unsafe { drop(Box::from_raw(raw)) };
         }
@@ -648,14 +789,5 @@ impl Agent for DynamicCompositeAgent {
 
     fn role_name(&self) -> &str {
         &self.role_name
-    }
-}
-
-impl Drop for DynamicCompositeAgent {
-    fn drop(&mut self) {
-        let raw = self.pending_add.swap(ptr::null_mut(), Ordering::AcqRel);
-        if !raw.is_null() {
-            unsafe { drop(Box::from_raw(raw)) };
-        }
     }
 }

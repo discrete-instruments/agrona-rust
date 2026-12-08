@@ -1,3 +1,5 @@
+use core::mem::MaybeUninit;
+
 use crate::bit_util::BitUtil;
 use crate::collections::PrimitiveInt;
 use crate::error::AgronaError;
@@ -7,9 +9,8 @@ use crate::error::AgronaError;
 /// Uses monotonic wrapping `head`/`tail` indices so all `capacity` slots are usable without
 /// sentinel-value restrictions (any value, including `i32::MIN`, can be stored) and `poll` avoids
 /// clearing the slot.
-#[derive(Debug, Clone)]
 pub struct PrimitiveArrayQueue<T: PrimitiveInt> {
-    elements: Box<[T]>,
+    elements: Box<[MaybeUninit<T>]>,
     head: usize,
     tail: usize,
     mask: usize,
@@ -17,6 +18,13 @@ pub struct PrimitiveArrayQueue<T: PrimitiveInt> {
 
 impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
     pub const MIN_CAPACITY: usize = 8;
+
+    fn alloc_uninit(capacity: usize) -> Box<[MaybeUninit<T>]> {
+        let mut v = Vec::with_capacity(capacity);
+        // SAFETY: `MaybeUninit<T>` requires no initialization.
+        unsafe { v.set_len(capacity) };
+        v.into_boxed_slice()
+    }
 
     #[inline]
     pub fn new() -> Self {
@@ -38,7 +46,7 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
                 ))
             })?;
         Ok(Self {
-            elements: vec![T::ZERO; capacity].into_boxed_slice(),
+            elements: Self::alloc_uninit(capacity),
             head: 0,
             tail: 0,
             mask: capacity - 1,
@@ -66,7 +74,8 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
             self.increase_capacity();
         }
         let idx = self.tail & self.mask;
-        self.elements[idx] = element;
+        // SAFETY: `idx <= self.mask == self.elements.len() - 1`.
+        unsafe { self.elements.get_unchecked_mut(idx).write(element) };
         self.tail = self.tail.wrapping_add(1);
         true
     }
@@ -76,7 +85,9 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
         if self.head == self.tail {
             None
         } else {
-            Some(self.elements[self.head & self.mask])
+            let idx = self.head & self.mask;
+            // SAFETY: slot at `head & mask` is initialized when queue is non-empty.
+            Some(unsafe { self.elements.get_unchecked(idx).assume_init() })
         }
     }
 
@@ -85,7 +96,9 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
         if self.head == self.tail {
             None
         } else {
-            let v = self.elements[self.head & self.mask];
+            let idx = self.head & self.mask;
+            // SAFETY: slot at `head & mask` is initialized when queue is non-empty.
+            let v = unsafe { self.elements.get_unchecked(idx).assume_init() };
             self.head = self.head.wrapping_add(1);
             Some(v)
         }
@@ -97,21 +110,44 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
         self.tail = 0;
     }
 
+    /// Returns the queue's contents as at most two initialized contiguous slices `(front, back)`.
+    #[inline]
+    pub fn as_slices(&self) -> (&[T], &[T]) {
+        let len = self.len();
+        if len == 0 {
+            return (&[], &[]);
+        }
+        let cap = self.elements.len();
+        let head_idx = self.head & self.mask;
+        let first_len = (cap - head_idx).min(len);
+        let second_len = len - first_len;
+        // SAFETY: `MaybeUninit<T>` has identical layout to `T`, and all elements in
+        // `[head_idx .. head_idx + first_len]` and `[0 .. second_len]` are initialized.
+        unsafe {
+            let base = self.elements.as_ptr() as *const T;
+            let first = core::slice::from_raw_parts(base.add(head_idx), first_len);
+            let second = core::slice::from_raw_parts(base, second_len);
+            (first, second)
+        }
+    }
+
     #[inline]
     pub fn for_each<F: FnMut(T)>(&self, mut consumer: F) {
-        let len = self.len();
-        for i in 0..len {
-            let idx = self.head.wrapping_add(i) & self.mask;
-            consumer(self.elements[idx]);
+        let (a, b) = self.as_slices();
+        for &v in a {
+            consumer(v);
+        }
+        for &v in b {
+            consumer(v);
         }
     }
 
     #[inline]
     pub fn iter(&self) -> ArrayQueueIter<'_, T> {
+        let (a, b) = self.as_slices();
         ArrayQueueIter {
-            queue: self,
-            offset: 0,
-            len: self.len(),
+            first: a,
+            second: b,
         }
     }
 
@@ -120,12 +156,22 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
     fn increase_capacity(&mut self) {
         let old_cap = self.elements.len();
         let new_cap = old_cap.checked_shl(1).expect("queue capacity overflow");
-        let mut new_elements = vec![T::ZERO; new_cap].into_boxed_slice();
+        let mut new_elements = Self::alloc_uninit(new_cap);
         let head_idx = self.head & self.mask;
         let first_part = old_cap - head_idx;
-        new_elements[..first_part].copy_from_slice(&self.elements[head_idx..]);
-        if head_idx > 0 {
-            new_elements[first_part..old_cap].copy_from_slice(&self.elements[..head_idx]);
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.elements.as_ptr().add(head_idx),
+                new_elements.as_mut_ptr(),
+                first_part,
+            );
+            if head_idx > 0 {
+                core::ptr::copy_nonoverlapping(
+                    self.elements.as_ptr(),
+                    new_elements.as_mut_ptr().add(first_part),
+                    head_idx,
+                );
+            }
         }
         self.elements = new_elements;
         self.head = 0;
@@ -140,10 +186,60 @@ impl<T: PrimitiveInt> Default for PrimitiveArrayQueue<T> {
     }
 }
 
+impl<T: PrimitiveInt> Clone for PrimitiveArrayQueue<T> {
+    fn clone(&self) -> Self {
+        let cap = self.capacity();
+        let mut new_elements = Self::alloc_uninit(cap);
+        let (a, b) = self.as_slices();
+        let dst = new_elements.as_mut_ptr() as *mut T;
+        // SAFETY: `a.len() + b.len() == self.len() <= cap` and `MaybeUninit<T>` has layout of `T`.
+        unsafe {
+            if !a.is_empty() {
+                core::ptr::copy_nonoverlapping(a.as_ptr(), dst, a.len());
+            }
+            if !b.is_empty() {
+                core::ptr::copy_nonoverlapping(b.as_ptr(), dst.add(a.len()), b.len());
+            }
+        }
+        Self {
+            elements: new_elements,
+            head: 0,
+            tail: a.len() + b.len(),
+            mask: cap - 1,
+        }
+    }
+}
+
+impl<T: PrimitiveInt + core::fmt::Debug> core::fmt::Debug for PrimitiveArrayQueue<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T: PrimitiveInt> FromIterator<T> for PrimitiveArrayQueue<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let cap = lower.max(Self::MIN_CAPACITY);
+        let mut q = Self::with_capacity(cap).expect("queue capacity overflow");
+        for item in iter {
+            q.offer(item);
+        }
+        q
+    }
+}
+
+impl<T: PrimitiveInt> Extend<T> for PrimitiveArrayQueue<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        for item in iter {
+            self.offer(item);
+        }
+    }
+}
+
 pub struct ArrayQueueIter<'a, T: PrimitiveInt> {
-    queue: &'a PrimitiveArrayQueue<T>,
-    offset: usize,
-    len: usize,
+    first: &'a [T],
+    second: &'a [T],
 }
 
 impl<T: PrimitiveInt> Iterator for ArrayQueueIter<'_, T> {
@@ -151,19 +247,32 @@ impl<T: PrimitiveInt> Iterator for ArrayQueueIter<'_, T> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.offset >= self.len {
-            return None;
+        if let Some((&v, rest)) = self.first.split_first() {
+            self.first = rest;
+            Some(v)
+        } else if let Some((&v, rest)) = self.second.split_first() {
+            self.second = rest;
+            Some(v)
+        } else {
+            None
         }
-        let idx = self.queue.head.wrapping_add(self.offset) & self.queue.mask;
-        self.offset += 1;
-        Some(self.queue.elements[idx])
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let rem = self.len - self.offset;
+        let rem = self.first.len() + self.second.len();
         (rem, Some(rem))
     }
 }
 
 impl<T: PrimitiveInt> ExactSizeIterator for ArrayQueueIter<'_, T> {}
+
+impl<'a, T: PrimitiveInt> IntoIterator for &'a PrimitiveArrayQueue<T> {
+    type Item = T;
+    type IntoIter = ArrayQueueIter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}

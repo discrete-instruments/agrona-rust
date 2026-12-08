@@ -1,9 +1,11 @@
 use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
 use crate::bit_util::{BitUtil, CACHE_LINE_LENGTH};
-use crate::buffer::{AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer};
+use crate::buffer::{compare_slices_signed, AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer};
 use crate::error::AgronaError;
 
 /// Exact-size, zero-initialized, cache-line aligned off-heap buffer with RAII deallocation.
@@ -75,10 +77,18 @@ impl AlignedBuffer {
         self.alignment
     }
 
+    /// Returns a non-owning [`UnsafeBuffer`] view over this buffer's memory.
+    ///
+    /// # Safety
+    ///
+    /// The returned `UnsafeBuffer` does not carry a lifetime tying it to `self`.
+    /// Caller must ensure `self` outlives all uses of the returned `UnsafeBuffer`,
+    /// and must not create aliasing mutable/immutable references across the view
+    /// that violate Rust's aliasing rules.
     #[inline]
-    pub fn as_unsafe_buffer(&self) -> UnsafeBuffer {
+    pub unsafe fn as_unsafe_buffer(&self) -> UnsafeBuffer {
         // SAFETY: `self.ptr` is valid for `self.capacity` bytes.
-        unsafe { UnsafeBuffer::from_raw_parts(self.ptr.as_ptr(), self.capacity) }
+        UnsafeBuffer::from_raw_parts(self.ptr.as_ptr(), self.capacity)
     }
 }
 
@@ -145,8 +155,56 @@ impl PartialOrd for AlignedBuffer {
     }
 }
 
+impl Default for AlignedBuffer {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Hash for AlignedBuffer {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl AsRef<[u8]> for AlignedBuffer {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsMut<[u8]> for AlignedBuffer {
+    #[inline]
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl Deref for AlignedBuffer {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl DerefMut for AlignedBuffer {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.as_mut_slice()
+    }
+}
+
+impl From<&[u8]> for AlignedBuffer {
+    fn from(slice: &[u8]) -> Self {
+        Self::from_slice(slice)
+    }
+}
+
 impl Ord for AlignedBuffer {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.compare_signed(other)
+        compare_slices_signed(self.as_slice(), other.as_slice())
     }
 }

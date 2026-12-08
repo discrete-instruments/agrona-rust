@@ -15,24 +15,26 @@ pub mod prim2prim_map;
 pub mod prim_set;
 
 pub use array_list::PrimitiveArrayList;
-pub use array_queue::PrimitiveArrayQueue;
+pub use array_queue::{ArrayQueueIter, PrimitiveArrayQueue};
 pub use bi_int2obj_map::BiInt2ObjectMap;
-pub use bitset::BitSet;
+pub use bitset::{BitSet, BitSetOnesIter};
 pub use cache::Prim2ObjectCache;
 pub use hashing::{Hashing, DEFAULT_LOAD_FACTOR};
 pub use lru_cache::PrimLruCache;
 pub use obj2obj_map::{
-    Object2ObjectEntry, Object2ObjectHashMap, Object2ObjectOccupiedEntry, Object2ObjectVacantEntry,
+    Object2ObjectEntry, Object2ObjectHashMap, Object2ObjectIntoIter, Object2ObjectIter,
+    Object2ObjectIterMut, Object2ObjectOccupiedEntry, Object2ObjectVacantEntry,
 };
 pub use obj2prim_counter::Object2PrimCounterMap;
-pub use obj2prim_map::Object2PrimHashMap;
-pub use obj_set::ObjectHashSet;
+pub use obj2prim_map::{Object2PrimHashMap, Object2PrimIter};
+pub use obj_set::{ObjectHashSet, ObjectHashSetIntoIter, ObjectHashSetIter};
 pub use prim2obj_map::{
-    Prim2ObjectEntry, Prim2ObjectHashMap, Prim2ObjectOccupiedEntry, Prim2ObjectVacantEntry,
+    Prim2ObjectEntry, Prim2ObjectHashMap, Prim2ObjectIntoIter, Prim2ObjectIter,
+    Prim2ObjectIterMut, Prim2ObjectOccupiedEntry, Prim2ObjectVacantEntry,
 };
 pub use prim2prim_counter::Prim2PrimCounterMap;
-pub use prim2prim_map::Prim2PrimHashMap;
-pub use prim_set::PrimitiveHashSet;
+pub use prim2prim_map::{Prim2PrimHashMap, Prim2PrimIter};
+pub use prim_set::{PrimHashSetIter, PrimitiveHashSet};
 
 use std::collections::HashMap;
 use std::hash::Hash;

@@ -1,3 +1,6 @@
+use core::hash::{Hash, Hasher};
+use core::ops::{Index, IndexMut};
+
 use crate::collections::{ArrayUtil, PrimitiveInt};
 use crate::error::AgronaError;
 
@@ -271,3 +274,70 @@ impl<T: PrimitiveInt> PartialEq for PrimitiveArrayList<T> {
 }
 
 impl<T: PrimitiveInt> Eq for PrimitiveArrayList<T> {}
+
+impl<T: PrimitiveInt> Hash for PrimitiveArrayList<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.elements.hash(state);
+    }
+}
+
+impl<T: PrimitiveInt> Index<usize> for PrimitiveArrayList<T> {
+    type Output = T;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.elements[index]
+    }
+}
+
+impl<T: PrimitiveInt> IndexMut<usize> for PrimitiveArrayList<T> {
+    #[inline]
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        &mut self.elements[index]
+    }
+}
+
+impl<T: PrimitiveInt> FromIterator<T> for PrimitiveArrayList<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut list = Self::with_capacity(lower, T::DEFAULT_NULL_VALUE);
+        for item in iter {
+            list.add(item);
+        }
+        list
+    }
+}
+
+impl<T: PrimitiveInt> Extend<T> for PrimitiveArrayList<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.ensure_capacity(self.elements.len() + lower);
+        }
+        for item in iter {
+            self.add(item);
+        }
+    }
+}
+
+impl<'a, T: PrimitiveInt> IntoIterator for &'a PrimitiveArrayList<T> {
+    type Item = &'a T;
+    type IntoIter = core::slice::Iter<'a, T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.elements.iter()
+    }
+}
+
+impl<T: PrimitiveInt> IntoIterator for PrimitiveArrayList<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.elements.into_iter()
+    }
+}

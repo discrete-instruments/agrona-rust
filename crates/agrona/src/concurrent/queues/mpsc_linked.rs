@@ -69,7 +69,7 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     /// Must only be called from at most one consumer thread concurrently.
     #[inline]
     pub unsafe fn poll_unchecked(&self) -> Option<T> {
-        let head = self.head.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Relaxed);
         let next = (*head).next.load(Ordering::Acquire);
         if next.is_null() {
             return None;
@@ -87,7 +87,7 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     /// Must only be called from at most one consumer thread concurrently.
     #[inline]
     pub unsafe fn peek_unchecked(&self) -> Option<&T> {
-        let head = self.head.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Relaxed);
         let next = (*head).next.load(Ordering::Acquire);
         if next.is_null() {
             None
@@ -102,7 +102,7 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     /// Must only be called from the consumer thread (not concurrently with `poll_unchecked`).
     #[inline]
     pub unsafe fn is_empty_consumer(&self) -> bool {
-        let head = self.head.load(Ordering::Acquire);
+        let head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         head == tail
     }
@@ -112,7 +112,7 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     /// # Safety
     /// Must only be called from the consumer thread (not concurrently with `poll_unchecked`).
     pub unsafe fn len_consumer(&self) -> usize {
-        let mut head = self.head.load(Ordering::Acquire);
+        let mut head = self.head.load(Ordering::Relaxed);
         let tail = self.tail.load(Ordering::Acquire);
         let mut count = 0usize;
         while head != tail && count < usize::MAX {
@@ -122,6 +122,46 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
             }
             head = next;
             count += 1;
+        }
+        count
+    }
+
+    /// Drains up to `limit` items from the single consumer thread, storing the updated `head`
+    /// pointer once on completion (or panic).
+    ///
+    /// # Safety
+    /// Must only be called from at most one consumer thread concurrently.
+    pub unsafe fn drain_unchecked<F: FnMut(T)>(&self, mut consumer: F, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        struct HeadGuard<'a, T> {
+            head_ptr: &'a AtomicPtr<Node<T>>,
+            curr: *mut Node<T>,
+        }
+        impl<T> Drop for HeadGuard<'_, T> {
+            #[inline]
+            fn drop(&mut self) {
+                self.head_ptr.store(self.curr, Ordering::Release);
+            }
+        }
+
+        let mut guard = HeadGuard {
+            head_ptr: &self.head,
+            curr: self.head.load(Ordering::Relaxed),
+        };
+        let mut count = 0usize;
+        while count < limit {
+            let next = (*guard.curr).next.load(Ordering::Acquire);
+            if next.is_null() {
+                break;
+            }
+            let item = (*next).value.get().read().assume_init_read();
+            let old = guard.curr;
+            guard.curr = next;
+            drop(Box::from_raw(old));
+            count += 1;
+            consumer(item);
         }
         count
     }
@@ -137,6 +177,25 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     }
 
     #[inline]
+    pub fn drain<F: FnMut(T)>(&mut self, consumer: F) -> usize {
+        unsafe { self.drain_unchecked(consumer, usize::MAX) }
+    }
+
+    #[inline]
+    pub fn drain_limit<F: FnMut(T)>(&mut self, consumer: F, limit: usize) -> usize {
+        unsafe { self.drain_unchecked(consumer, limit) }
+    }
+
+    #[inline]
+    pub fn drain_to(&mut self, target: &mut Vec<T>, limit: usize) -> usize {
+        unsafe { self.drain_unchecked(|item| target.push(item), limit) }
+    }
+
+    pub fn clear(&mut self) {
+        self.drain(drop);
+    }
+
+    #[inline]
     pub fn is_empty(&mut self) -> bool {
         unsafe { self.is_empty_consumer() }
     }
@@ -144,6 +203,13 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     #[inline]
     pub fn len(&mut self) -> usize {
         unsafe { self.len_consumer() }
+    }
+}
+
+impl<T> core::fmt::Debug for ManyToOneConcurrentLinkedQueue<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("ManyToOneConcurrentLinkedQueue")
+            .finish_non_exhaustive()
     }
 }
 
@@ -196,6 +262,21 @@ impl<T> LinkedMpscConsumer<T> {
     #[inline]
     pub fn peek(&mut self) -> Option<&T> {
         unsafe { self.inner.peek_unchecked() }
+    }
+
+    #[inline]
+    pub fn drain<F: FnMut(T)>(&mut self, consumer: F) -> usize {
+        unsafe { self.inner.drain_unchecked(consumer, usize::MAX) }
+    }
+
+    #[inline]
+    pub fn drain_limit<F: FnMut(T)>(&mut self, consumer: F, limit: usize) -> usize {
+        unsafe { self.inner.drain_unchecked(consumer, limit) }
+    }
+
+    #[inline]
+    pub fn drain_to(&mut self, target: &mut Vec<T>, limit: usize) -> usize {
+        unsafe { self.inner.drain_unchecked(|item| target.push(item), limit) }
     }
 
     #[inline]

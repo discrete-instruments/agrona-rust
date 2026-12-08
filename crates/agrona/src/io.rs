@@ -175,7 +175,7 @@ impl<'a, B: DirectBuffer + ?Sized> DirectBufferDataInput<'a, B> {
             self.position += to_skip;
             to_skip as isize
         } else {
-            let back = (-n) as usize;
+            let back = n.unsigned_abs();
             let actual = back.min(self.position);
             self.position -= actual;
             -(actual as isize)
@@ -252,20 +252,33 @@ impl<'a, B: DirectBuffer + ?Sized> DirectBufferDataInput<'a, B> {
         if self.remaining() == 0 {
             return Ok(None);
         }
-        let mut line = String::new();
-        while self.remaining() > 0 {
-            let b = self.read_u8()?;
-            match b {
-                b'\n' => break,
-                b'\r' => {
-                    if self.remaining() > 0 && self.buffer.get_u8(self.position) == b'\n' {
-                        self.position += 1;
-                    }
-                    break;
-                }
-                _ => line.push(b as char),
+        let slice = &self.buffer.as_slice()[self.position..self.limit];
+        let mut end = slice.len();
+        let mut advance = slice.len();
+        for (i, &b) in slice.iter().enumerate() {
+            if b == b'\n' {
+                end = i;
+                advance = i + 1;
+                break;
+            }
+            if b == b'\r' {
+                end = i;
+                advance = if slice.get(i + 1) == Some(&b'\n') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                break;
             }
         }
+        let line_bytes = &slice[..end];
+        let line = if line_bytes.is_ascii() {
+            // SAFETY: checked `is_ascii()`.
+            unsafe { core::str::from_utf8_unchecked(line_bytes) }.to_owned()
+        } else {
+            line_bytes.iter().map(|&b| b as char).collect()
+        };
+        self.position += advance;
         Ok(Some(line))
     }
 
@@ -332,6 +345,7 @@ impl<'a, B: MutableDirectBuffer + ?Sized> DirectBufferOutputStream<'a, B> {
     }
 
     pub fn with_range(buffer: &'a mut B, offset: usize, length: usize) -> Self {
+        buffer.bounds_check(offset, length);
         Self {
             buffer,
             offset,

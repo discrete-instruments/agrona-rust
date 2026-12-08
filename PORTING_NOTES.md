@@ -1,4 +1,4 @@
-# Agrona Rust Port (`agrona` v2.8.0)
+# Agrona Rust Port (`agrona` v2.8.1)
 
 Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Java repository intact alongside the Cargo workspace (`Cargo.toml` + `crates/`).
 
@@ -22,7 +22,7 @@ Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Jav
 | `org.agrona.concurrent.{clocks, IdleStrategy, Agent*, ShutdownSignalBarrier, SnowflakeIdGenerator, CountedErrorHandler, NoOpLock}` | `agrona::concurrent::{clocks, idle_strategy, agent, shutdown_barrier, snowflake, CountedErrorHandler, NoOpLock}` | Lock-free seqlock `OffsetEpochNanoClock`; async-signal-safe self-pipe hook |
 | `org.agrona.concurrent.affinity.ThreadAffinity` | `agrona::concurrent::affinity::ThreadAffinity` | Linux `sched_setaffinity`/`sched_getaffinity`; returns `Unsupported` elsewhere |
 | `org.agrona.concurrent.ringbuffer.*` | `agrona::concurrent::ringbuffer::*` | Byte-for-byte wire-compatible with Java Agrona/Aeron |
-| `org.agrona.concurrent.broadcast.*` | `agrona::concurrent::broadcast::*` | Byte-for-byte wire-compatible; `SeqCst` intent fence + atomic `Relaxed` payload copy |
+| `org.agrona.concurrent.broadcast.*` | `agrona::concurrent::broadcast::*` | Byte-for-byte wire-compatible; `Release` intent fence + `Acquire` validate fence + atomic `Relaxed` payload copy |
 | `org.agrona.concurrent.errors.*` | `agrona::concurrent::errors::*` | Byte-for-byte wire-compatible `DistinctErrorLog` + `ErrorLogReader` |
 | `org.agrona.concurrent.status.*` | `agrona::concurrent::status::*` | Byte-for-byte wire-compatible `CountersReader`, `CountersManager`, `ConcurrentCountersManager`, `AtomicCounter`, `Position`, `StatusIndicator` |
 | `org.agrona.io.*`, `org.agrona.sbe.*`, `org.agrona.console.ContinueBarrier`, `org.agrona.hints.ThreadHints` | `agrona::{io, sbe, console, hints}` | `Read`/`Write`/`Seek` stream adapters and SBE flyweight traits |
@@ -43,3 +43,22 @@ Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Jav
   - Fixed `DeadlineTimerWheel` negative ID bounds check and `NULL_DEADLINE` rejection.
   - Fixed `CopyBroadcastReceiver` lap-safe bounds validation before scratch copy.
   - Fixed `ManyToOne`/`OneToOneRingBuffer::controlled_read` `max_block_length` update on `Action::Commit`.
+
+### Parity & Performance Optimization Highlights
+- **Buffers & Utilities**:
+  - `AlignedBuffer::as_unsafe_buffer()` and `MappedFile::as_unsafe_buffer()` are `unsafe fn` requiring callers to uphold buffer lifetime guarantees; `AtomicBuffer` write methods enforce `assert_writable()`.
+  - `BitUtil::from_hex` and `BitUtil::from_hex_bytes` reject odd lengths and non-ASCII/non-hex bytes via a 256-entry sentinel table; `AsciiEncoding::write_natural_int_ascii_from_end` validates non-negative inputs and destination bounds; `Crc32`/`Crc32c` use 8-byte alignment prologues and 3x256B stripes when hardware instructions are active.
+  - `DeadlineTimerWheel` supports `TimeUnit::{Minutes, Hours, Days}`, `Clone`, `free_hints` slot scan acceleration, `now == i64::MAX` (`NULL_DEADLINE`) expiry, and re-entrant `schedule_timer` during `poll()` without slot stealing.
+- **Collections**:
+  - `PrimLruCache` uses O(1) flat intrusive doubly-linked lists plus a pre-sized `Prim2PrimHashMap<K, u32>` index and panic-safe closer eviction.
+  - `Object2ObjectHashMap`, `ObjectHashSet`, and `Object2PrimHashMap` use 1-byte H2 metadata tags (`ctrl: Box<[u8]>`) to filter probe collisions before key equality checks.
+  - All `MaybeUninit` collections implement panic-safe `Drop` guards (`unlink`/`clear` before element drop and `RehashGuard` rollback), exact `compact()` capacity thresholds, `reserve`, `Index`, `FromIterator`, `Extend`, and `IntoIterator`.
+- **Concurrent Queues & Runtime**:
+  - `OneToOneConcurrentArrayQueue` and `ManyToOneConcurrentArrayQueue` batch consumer `head` `Release` updates via unwind-safe `HeadGuard` and harden wrap-around / stale-cache handling in `drain_unchecked` and `offer_unchecked`.
+  - `ManyToManyConcurrentArrayQueue` uses strided slot permutations (`capacity >= 16`) to cut false sharing and adds `peek` / `*_shared` batch drains.
+  - `SnowflakeIdGenerator` packs sequence/node/timestamp into a single `AtomicU64` CAS loop; `OffsetEpochNanoClock` uses lock-free `CachePadded<SeqlockSnapshot>` reads; `AgentRunner` exposes `start_with_builder`, `thread()`, and `unpark()`, with an unwind-safe `OnCloseGuard`.
+- **Off-Heap IPC**:
+  - `RingBuffer` adds `write_buffer`, `read_all`, and `controlled_read_all` alongside raw aligned trailer helpers.
+  - `BroadcastTransmitter` / `BroadcastReceiver` use `Release`/`Acquire` intent-validation fences, torn-header detection, `transmit_buffer`, and `CopyBroadcastReceiver::with_scratch_length`.
+  - `DistinctErrorLog` uses `RwLock<LogState>` double-checked locking, collision-checked `message_offsets`, zero-copy `ErrorLogReader::read` + `read_with_consumer`, and `ErrorCharset`.
+  - `CountersReader::for_each_metadata` passes zero-copy key views directly into `meta_data_buffer`; `CountersManager` / `ConcurrentCountersManager` add `allocate_with_key_buffer`, `new_counter*`, and unwind-safe rollback; `AtomicCounter`, `UnsafeBufferPosition`, and `UnsafeBufferStatusIndicator` verify alignment/bounds in `new()` and auto-derive `Send`/`Sync` from the backing `AtomicBuffer`.

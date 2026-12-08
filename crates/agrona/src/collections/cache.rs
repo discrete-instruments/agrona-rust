@@ -1,4 +1,5 @@
 use core::cell::Cell;
+use core::fmt;
 use core::mem::MaybeUninit;
 
 use crate::collections::{validate_positive_power_of_two, ArrayUtil, PrimitiveInt};
@@ -131,18 +132,33 @@ impl<K: PrimitiveInt, V, F: FnMut(V)> Prim2ObjectCache<K, V, F> {
         let set_begin = set_idx << self.set_size_shift;
         for i in set_begin..set_begin + count {
             if self.keys[i] == key {
-                self.cache_hits.set(self.cache_hits.get() + 1);
+                self.cache_hits.set(self.cache_hits.get().wrapping_add(1));
                 return Some(unsafe { self.values[i].assume_init_ref() });
             }
         }
-        self.cache_misses.set(self.cache_misses.get() + 1);
+        self.cache_misses.set(self.cache_misses.get().wrapping_add(1));
+        None
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, key: K) -> Option<&mut V> {
+        let set_idx = self.set_index(key);
+        let count = self.set_counts[set_idx];
+        let set_begin = set_idx << self.set_size_shift;
+        for i in set_begin..set_begin + count {
+            if self.keys[i] == key {
+                self.cache_hits.set(self.cache_hits.get().wrapping_add(1));
+                return Some(unsafe { self.values[i].assume_init_mut() });
+            }
+        }
+        self.cache_misses.set(self.cache_misses.get().wrapping_add(1));
         None
     }
 
     /// Inserts `(key, value)` at the head of its set, firing `eviction_consumer` for any evicted
     /// or replaced value (single-shift optimization).
     pub fn put(&mut self, key: K, value: V) {
-        self.cache_puts += 1;
+        self.cache_puts = self.cache_puts.wrapping_add(1);
         let set_idx = self.set_index(key);
         let count = self.set_counts[set_idx];
         let set_begin = set_idx << self.set_size_shift;
@@ -263,6 +279,27 @@ impl<K: PrimitiveInt, V, F: FnMut(V)> Prim2ObjectCache<K, V, F> {
                 (self.keys[i], unsafe { self.values[i].assume_init_ref() })
             })
         })
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (K, &mut V)> + '_ {
+        let keys = &self.keys;
+        let counts = &self.set_counts;
+        let shift = self.set_size_shift;
+        self.values.chunks_mut(self.set_size).enumerate().flat_map(move |(set_idx, chunk)| {
+            let set_begin = set_idx << shift;
+            let count = counts[set_idx];
+            chunk[..count].iter_mut().enumerate().map(move |(offset, slot)| {
+                (keys[set_begin + offset], unsafe { slot.assume_init_mut() })
+            })
+        })
+    }
+}
+
+impl<K: PrimitiveInt + fmt::Debug, V: fmt::Debug, F: FnMut(V)> fmt::Debug
+    for Prim2ObjectCache<K, V, F>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map().entries(self.iter()).finish()
     }
 }
 

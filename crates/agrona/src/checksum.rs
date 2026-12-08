@@ -1,4 +1,4 @@
-//! Hardware-accelerated and slicing-by-8 software CRC-32 and CRC-32C checksums.
+use crate::buffer::{maybe_check_bounds, DirectBuffer};
 
 const fn build_crc_tables(poly: u32) -> [[u32; 256]; 8] {
     let mut tables = [[0u32; 256]; 8];
@@ -139,9 +139,8 @@ fn crc_slicing_by_8(tables: &[[u32; 256]; 8], data: &[u8]) -> u32 {
         i += 8;
     }
 
-    while i < len {
-        crc = tables[0][((crc ^ data[i] as u32) & 0xFF) as usize] ^ (crc >> 8);
-        i += 1;
+    for &b in &data[i..] {
+        crc = tables[0][((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
 
     !crc
@@ -154,6 +153,18 @@ pub trait Checksum: Send + Sync {
     #[inline]
     fn compute_u32(&self, data: &[u8]) -> u32 {
         self.compute(data) as u32
+    }
+
+    #[inline]
+    fn compute_buffer(&self, buf: &dyn DirectBuffer, offset: usize, length: usize) -> i32 {
+        maybe_check_bounds(offset, length, buf.capacity());
+        let slice = if length == 0 {
+            &[]
+        } else {
+            // SAFETY: bounds checked above against `buf.capacity()`.
+            unsafe { core::slice::from_raw_parts(buf.as_ptr().add(offset), length) }
+        };
+        self.compute(slice)
     }
 
     /// Computes checksum over a raw buffer address range.
@@ -172,7 +183,7 @@ pub trait Checksum: Send + Sync {
 }
 
 /// IEEE 802.3 CRC-32 checksum implementation matching `org.agrona.checksum.Crc32`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Crc32;
 
 impl Crc32 {
@@ -191,6 +202,26 @@ impl Crc32 {
         let mut crc = 0xFFFF_FFFF_u32;
         let mut ptr = data.as_ptr();
         let mut remaining = data.len();
+
+        if remaining >= STRIPE_BYTES * 3 + 8 {
+            let misalign = (ptr as usize) & 7;
+            if misalign != 0 {
+                let prefix = 8 - misalign;
+                if (prefix & 1) != 0 {
+                    crc = __crc32b(crc, *ptr);
+                    ptr = ptr.add(1);
+                }
+                if (prefix & 2) != 0 {
+                    crc = __crc32h(crc, core::ptr::read_unaligned(ptr as *const u16).to_le());
+                    ptr = ptr.add(2);
+                }
+                if (prefix & 4) != 0 {
+                    crc = __crc32w(crc, core::ptr::read_unaligned(ptr as *const u32).to_le());
+                    ptr = ptr.add(4);
+                }
+                remaining -= prefix;
+            }
+        }
 
         while remaining >= STRIPE_BYTES * 3 {
             let mut c0 = crc;
@@ -242,14 +273,22 @@ impl Crc32 {
 
     #[inline]
     pub fn crc32(data: &[u8]) -> u32 {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
         {
-            if std::arch::is_aarch64_feature_detected!("crc") {
-                // SAFETY: feature detected above.
-                return unsafe { Self::compute_aarch64(data) };
-            }
+            // SAFETY: compile-time `crc` feature is enabled.
+            unsafe { Self::compute_aarch64(data) }
         }
-        Self::compute_sw(data)
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+        {
+            #[cfg(all(target_arch = "aarch64", not(target_feature = "crc")))]
+            {
+                if std::arch::is_aarch64_feature_detected!("crc") {
+                    // SAFETY: feature detected above.
+                    return unsafe { Self::compute_aarch64(data) };
+                }
+            }
+            Self::compute_sw(data)
+        }
     }
 }
 
@@ -261,7 +300,7 @@ impl Checksum for Crc32 {
 }
 
 /// Castagnoli (RFC 3720) CRC-32C checksum implementation matching `org.agrona.checksum.Crc32c`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Crc32c;
 
 impl Crc32c {
@@ -280,6 +319,26 @@ impl Crc32c {
         let mut crc = 0xFFFF_FFFF_u32;
         let mut ptr = data.as_ptr();
         let mut remaining = data.len();
+
+        if remaining >= STRIPE_BYTES * 3 + 8 {
+            let misalign = (ptr as usize) & 7;
+            if misalign != 0 {
+                let prefix = 8 - misalign;
+                if (prefix & 1) != 0 {
+                    crc = __crc32cb(crc, *ptr);
+                    ptr = ptr.add(1);
+                }
+                if (prefix & 2) != 0 {
+                    crc = __crc32ch(crc, core::ptr::read_unaligned(ptr as *const u16).to_le());
+                    ptr = ptr.add(2);
+                }
+                if (prefix & 4) != 0 {
+                    crc = __crc32cw(crc, core::ptr::read_unaligned(ptr as *const u32).to_le());
+                    ptr = ptr.add(4);
+                }
+                remaining -= prefix;
+            }
+        }
 
         while remaining >= STRIPE_BYTES * 3 {
             let mut c0 = crc;
@@ -340,6 +399,26 @@ impl Crc32c {
         let mut ptr = data.as_ptr();
         let mut remaining = data.len();
 
+        if remaining >= STRIPE_BYTES * 3 + 8 {
+            let misalign = (ptr as usize) & 7;
+            if misalign != 0 {
+                let prefix = 8 - misalign;
+                if (prefix & 1) != 0 {
+                    crc = _mm_crc32_u8(crc, *ptr);
+                    ptr = ptr.add(1);
+                }
+                if (prefix & 2) != 0 {
+                    crc = _mm_crc32_u16(crc, core::ptr::read_unaligned(ptr as *const u16).to_le());
+                    ptr = ptr.add(2);
+                }
+                if (prefix & 4) != 0 {
+                    crc = _mm_crc32_u32(crc, core::ptr::read_unaligned(ptr as *const u32).to_le());
+                    ptr = ptr.add(4);
+                }
+                remaining -= prefix;
+            }
+        }
+
         while remaining >= STRIPE_BYTES * 3 {
             let mut c0 = crc;
             let mut c1 = 0u32;
@@ -390,21 +469,43 @@ impl Crc32c {
 
     #[inline]
     pub fn crc32c(data: &[u8]) -> u32 {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "crc"),
+            all(target_arch = "x86_64", target_feature = "sse4.2")
+        ))]
         {
-            if std::arch::is_aarch64_feature_detected!("crc") {
-                // SAFETY: feature detected above.
-                return unsafe { Self::compute_aarch64(data) };
+            #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+            {
+                // SAFETY: compile-time `crc` feature is enabled.
+                unsafe { Self::compute_aarch64(data) }
+            }
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse4.2"))]
+            {
+                // SAFETY: compile-time `sse4.2` feature is enabled.
+                unsafe { Self::compute_x86_64(data) }
             }
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(not(any(
+            all(target_arch = "aarch64", target_feature = "crc"),
+            all(target_arch = "x86_64", target_feature = "sse4.2")
+        )))]
         {
-            if std::arch::is_x86_feature_detected!("sse4.2") {
-                // SAFETY: feature detected above.
-                return unsafe { Self::compute_x86_64(data) };
+            #[cfg(all(target_arch = "aarch64", not(target_feature = "crc")))]
+            {
+                if std::arch::is_aarch64_feature_detected!("crc") {
+                    // SAFETY: feature detected above.
+                    return unsafe { Self::compute_aarch64(data) };
+                }
             }
+            #[cfg(all(target_arch = "x86_64", not(target_feature = "sse4.2")))]
+            {
+                if std::arch::is_x86_feature_detected!("sse4.2") {
+                    // SAFETY: feature detected above.
+                    return unsafe { Self::compute_x86_64(data) };
+                }
+            }
+            Self::compute_sw(data)
         }
-        Self::compute_sw(data)
     }
 }
 

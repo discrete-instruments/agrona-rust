@@ -222,7 +222,8 @@ impl ExpandableRingBuffer {
 
         let mut position = self.head + head_offset as u64;
         let mut count = 0usize;
-        let view = self.buffer.as_unsafe_buffer();
+        // SAFETY: `view` does not outlive `&self`, and reads are shared.
+        let view = unsafe { self.buffer.as_unsafe_buffer() };
 
         while count < limit && position < self.tail {
             let offset = (position as usize) & self.mask;
@@ -273,7 +274,8 @@ impl ExpandableRingBuffer {
         let initial_head = self.head;
         let tail = self.tail;
         let mask = self.mask;
-        let view = self.buffer.as_unsafe_buffer();
+        // SAFETY: `view` does not outlive `&mut self`, and `guard` updates `self.head` on drop.
+        let view = unsafe { self.buffer.as_unsafe_buffer() };
 
         let mut guard = HeadGuard {
             ring_head: &mut self.head,
@@ -345,6 +347,81 @@ impl ExpandableRingBuffer {
         self.tail = remaining as u64;
 
         true
+    }
+
+    #[inline]
+    pub fn head(&self) -> u64 {
+        self.head
+    }
+
+    #[inline]
+    pub fn tail(&self) -> u64 {
+        self.tail
+    }
+
+    /// Reads up to `limit` messages starting at the current `head` without advancing `head`.
+    pub fn for_each_from_head<F>(&self, limit: usize, consumer: F) -> usize
+    where
+        F: FnMut(&UnsafeBuffer, usize, usize, usize) -> bool,
+    {
+        self.for_each(0, limit, consumer).unwrap_or(0)
+    }
+
+    /// Reads up to `limit` messages starting at `head_offset` with a mutable buffer view.
+    ///
+    /// Returns the number of bytes scanned (including padding).
+    pub fn for_each_mut<F>(
+        &mut self,
+        head_offset: usize,
+        limit: usize,
+        mut consumer: F,
+    ) -> Result<usize, AgronaError>
+    where
+        F: FnMut(&mut UnsafeBuffer, usize, usize, usize) -> bool,
+    {
+        let buffered = self.size();
+        if head_offset > buffered {
+            return Err(AgronaError::InvalidArgument(format!(
+                "head_offset={head_offset} exceeds buffered bytes={buffered}"
+            )));
+        }
+        if !BitUtil::is_aligned(head_offset, Self::HEADER_ALIGNMENT)? {
+            return Err(AgronaError::InvalidArgument(format!(
+                "head_offset={head_offset} must be aligned to {}",
+                Self::HEADER_ALIGNMENT
+            )));
+        }
+
+        let mut position = self.head + head_offset as u64;
+        let mut count = 0usize;
+        // SAFETY: `view` does not outlive `&mut self`, and we hold exclusive mutable access.
+        let mut view = unsafe { self.buffer.as_unsafe_buffer() };
+
+        while count < limit && position < self.tail {
+            let offset = (position as usize) & self.mask;
+            let length = view.get_i32(offset + MESSAGE_LENGTH_OFFSET) as usize;
+            let message_type_id = view.get_i32(offset + MESSAGE_TYPE_OFFSET);
+
+            let aligned_length = BitUtil::align_usize(length, Self::HEADER_ALIGNMENT);
+            position += aligned_length as u64;
+
+            if message_type_id == MESSAGE_TYPE_PADDING {
+                continue;
+            }
+
+            count += 1;
+            let new_head_offset = (position - self.head) as usize;
+            if !consumer(
+                &mut view,
+                offset + Self::HEADER_LENGTH,
+                length - Self::HEADER_LENGTH,
+                new_head_offset,
+            ) {
+                break;
+            }
+        }
+
+        Ok((position - (self.head + head_offset as u64)) as usize)
     }
 }
 

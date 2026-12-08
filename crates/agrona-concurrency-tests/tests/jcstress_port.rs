@@ -735,8 +735,9 @@ fn stress_all_four_concurrent_queues() {
 fn stress_broadcast_heavy_lapping_never_panics_or_corrupts() {
     let cap = 1024usize;
     let buf = Arc::new(AlignedBuffer::new(cap + BroadcastBufferDescriptor::TRAILER_LENGTH));
-    let tx_buf = buf.as_unsafe_buffer();
-    let rx_buf = buf.as_unsafe_buffer();
+    // SAFETY: `buf` is kept alive via Arc inside tx/rx scopes.
+    let tx_buf = unsafe { buf.as_unsafe_buffer() };
+    let rx_buf = unsafe { buf.as_unsafe_buffer() };
 
     let done = Arc::new(AtomicBool::new(false));
     let done_r = Arc::clone(&done);

@@ -1,7 +1,7 @@
 use core::cell::{Cell, UnsafeCell};
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::bit_util::BitUtil;
@@ -10,13 +10,13 @@ use crate::concurrent::CachePadded;
 use crate::error::AgronaError;
 
 struct SpscProducerFields {
-    tail: AtomicUsize,
-    head_cache: UnsafeCell<usize>,
+    tail: AtomicU64,
+    head_cache: UnsafeCell<u64>,
 }
 
 struct SpscConsumerFields {
-    head: AtomicUsize,
-    tail_cache: UnsafeCell<usize>,
+    head: AtomicU64,
+    tail_cache: UnsafeCell<u64>,
 }
 
 /// Lock-free Single-Producer Single-Consumer bounded array queue with inline `MaybeUninit<T>`
@@ -46,11 +46,11 @@ impl<T> OneToOneConcurrentArrayQueue<T> {
         }
         Ok(Self {
             producer: CachePadded::new(SpscProducerFields {
-                tail: AtomicUsize::new(0),
+                tail: AtomicU64::new(0),
                 head_cache: UnsafeCell::new(0),
             }),
             consumer: CachePadded::new(SpscConsumerFields {
-                head: AtomicUsize::new(0),
+                head: AtomicU64::new(0),
                 tail_cache: UnsafeCell::new(0),
             }),
             capacity,
@@ -85,29 +85,29 @@ impl<T> OneToOneConcurrentArrayQueue<T> {
 
     #[inline]
     pub fn added_count(&self) -> u64 {
-        self.producer.tail.load(Ordering::SeqCst) as u64
+        self.producer.tail.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn removed_count(&self) -> u64 {
-        self.consumer.head.load(Ordering::SeqCst) as u64
+        self.consumer.head.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        let h = self.consumer.head.load(Ordering::SeqCst);
-        let t = self.producer.tail.load(Ordering::SeqCst);
+        let h = self.consumer.head.load(Ordering::Acquire);
+        let t = self.producer.tail.load(Ordering::Acquire);
         h >= t
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        let mut h_before = self.consumer.head.load(Ordering::SeqCst);
+        let mut h_before = self.consumer.head.load(Ordering::Acquire);
         loop {
-            let t = self.producer.tail.load(Ordering::SeqCst);
-            let h_after = self.consumer.head.load(Ordering::SeqCst);
+            let t = self.producer.tail.load(Ordering::Acquire);
+            let h_after = self.consumer.head.load(Ordering::Acquire);
             if h_before == h_after {
-                return t.saturating_sub(h_after).min(self.capacity);
+                return (t.saturating_sub(h_after) as usize).min(self.capacity);
             }
             h_before = h_after;
         }
@@ -121,14 +121,16 @@ impl<T> OneToOneConcurrentArrayQueue<T> {
     pub unsafe fn offer_unchecked(&self, item: T) -> Result<(), T> {
         let current_tail = self.producer.tail.load(Ordering::Relaxed);
         let mut head_cache = *self.producer.head_cache.get();
-        if current_tail.wrapping_sub(head_cache) >= self.capacity {
+        let offer_limit = head_cache.wrapping_add(self.capacity as u64);
+        if (offer_limit.wrapping_sub(current_tail) as i64) <= 0 {
             head_cache = self.consumer.head.load(Ordering::Acquire);
             *self.producer.head_cache.get() = head_cache;
-            if current_tail.wrapping_sub(head_cache) >= self.capacity {
+            let new_limit = head_cache.wrapping_add(self.capacity as u64);
+            if (new_limit.wrapping_sub(current_tail) as i64) <= 0 {
                 return Err(item);
             }
         }
-        let idx = current_tail & self.mask;
+        let idx = (current_tail as usize) & self.mask;
         // SAFETY: `idx` is masked to `capacity - 1` which equals `buffer.len() - 1`.
         (*self.buffer.get_unchecked(idx).get()).write(item);
         self.producer
@@ -145,14 +147,14 @@ impl<T> OneToOneConcurrentArrayQueue<T> {
     pub unsafe fn poll_unchecked(&self) -> Option<T> {
         let current_head = self.consumer.head.load(Ordering::Relaxed);
         let mut tail_cache = *self.consumer.tail_cache.get();
-        if current_head == tail_cache {
+        if (tail_cache.wrapping_sub(current_head) as i64) <= 0 {
             tail_cache = self.producer.tail.load(Ordering::Acquire);
             *self.consumer.tail_cache.get() = tail_cache;
-            if current_head == tail_cache {
+            if (tail_cache.wrapping_sub(current_head) as i64) <= 0 {
                 return None;
             }
         }
-        let idx = current_head & self.mask;
+        let idx = (current_head as usize) & self.mask;
         // SAFETY: `idx` is masked to `capacity - 1` which equals `buffer.len() - 1`.
         let item = (*self.buffer.get_unchecked(idx).get()).assume_init_read();
         self.consumer
@@ -169,14 +171,14 @@ impl<T> OneToOneConcurrentArrayQueue<T> {
     pub unsafe fn peek_unchecked(&self) -> Option<&T> {
         let current_head = self.consumer.head.load(Ordering::Relaxed);
         let mut tail_cache = *self.consumer.tail_cache.get();
-        if current_head == tail_cache {
+        if (tail_cache.wrapping_sub(current_head) as i64) <= 0 {
             tail_cache = self.producer.tail.load(Ordering::Acquire);
             *self.consumer.tail_cache.get() = tail_cache;
-            if current_head == tail_cache {
+            if (tail_cache.wrapping_sub(current_head) as i64) <= 0 {
                 return None;
             }
         }
-        let idx = current_head & self.mask;
+        let idx = (current_head as usize) & self.mask;
         // SAFETY: `idx` is masked to `capacity - 1` which equals `buffer.len() - 1`.
         Some((*self.buffer.get_unchecked(idx).get()).assume_init_ref())
     }
@@ -197,10 +199,11 @@ impl<T> OneToOneConcurrentArrayQueue<T> {
     }
 
     pub fn clear(&mut self) {
-        while self.poll().is_some() {}
+        let limit = self.len();
+        unsafe { self.drain_unchecked(drop, limit) };
     }
 
-    /// Drains up to `limit` items on the single consumer thread.
+    /// Drains up to `limit` items on the single consumer thread with batched `head` Release.
     ///
     /// # Safety
     /// Must only be called from at most one consumer thread concurrently.
@@ -208,21 +211,63 @@ impl<T> OneToOneConcurrentArrayQueue<T> {
         if limit == 0 {
             return 0;
         }
-        let mut current_head = self.consumer.head.load(Ordering::Relaxed);
-        let avail = self
-            .producer
-            .tail
-            .load(Ordering::Acquire)
-            .wrapping_sub(current_head);
+        let initial_head = self.consumer.head.load(Ordering::Relaxed);
+        let tail = self.producer.tail.load(Ordering::Acquire);
+        *self.consumer.tail_cache.get() = tail;
+        let avail = (tail.saturating_sub(initial_head) as usize).min(self.capacity);
         let count = avail.min(limit);
+        if count == 0 {
+            return 0;
+        }
+
+        struct HeadGuard<'a> {
+            head: &'a AtomicU64,
+            next_head: u64,
+        }
+        impl Drop for HeadGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                self.head.store(self.next_head, Ordering::Release);
+            }
+        }
+
+        let mut guard = HeadGuard {
+            head: &self.consumer.head,
+            next_head: initial_head,
+        };
         for _ in 0..count {
-            let idx = current_head & self.mask;
+            let idx = (guard.next_head as usize) & self.mask;
             let item = (*self.buffer.get_unchecked(idx).get()).assume_init_read();
-            current_head = current_head.wrapping_add(1);
-            // Advance `head` before invoking consumer so a panicking callback doesn't re-deliver.
-            self.consumer.head.store(current_head, Ordering::Release);
+            guard.next_head = guard.next_head.wrapping_add(1);
             consumer(item);
         }
+        count
+    }
+
+    /// Bulk-drains up to `limit` items into `target` with a single `head` Release store.
+    ///
+    /// # Safety
+    /// Must only be called from at most one consumer thread concurrently.
+    pub unsafe fn drain_to_unchecked(&self, target: &mut Vec<T>, limit: usize) -> usize {
+        if limit == 0 {
+            return 0;
+        }
+        let initial_head = self.consumer.head.load(Ordering::Relaxed);
+        let tail = self.producer.tail.load(Ordering::Acquire);
+        *self.consumer.tail_cache.get() = tail;
+        let avail = (tail.saturating_sub(initial_head) as usize).min(self.capacity);
+        let count = avail.min(limit);
+        if count == 0 {
+            return 0;
+        }
+        target.reserve(count);
+        for step in 0..count {
+            let idx = (initial_head.wrapping_add(step as u64) as usize) & self.mask;
+            target.push((*self.buffer.get_unchecked(idx).get()).assume_init_read());
+        }
+        self.consumer
+            .head
+            .store(initial_head.wrapping_add(count as u64), Ordering::Release);
         count
     }
 }
@@ -232,7 +277,7 @@ impl<T> Drop for OneToOneConcurrentArrayQueue<T> {
         let mut head = self.consumer.head.load(Ordering::Acquire);
         let tail = self.producer.tail.load(Ordering::Acquire);
         while head != tail {
-            let idx = head & self.mask;
+            let idx = (head as usize) & self.mask;
             unsafe {
                 (*self.buffer.get_unchecked(idx).get()).assume_init_drop();
             }
@@ -259,11 +304,7 @@ impl<T> Pipe<T> for OneToOneConcurrentArrayQueue<T> {
     }
 
     fn drain<F: FnMut(T)>(&mut self, consumer: F) -> usize {
-        let limit = self
-            .producer
-            .tail
-            .load(Ordering::Acquire)
-            .wrapping_sub(self.consumer.head.load(Ordering::Relaxed));
+        let limit = self.len();
         unsafe { self.drain_unchecked(consumer, limit) }
     }
 
@@ -272,7 +313,7 @@ impl<T> Pipe<T> for OneToOneConcurrentArrayQueue<T> {
     }
 
     fn drain_to(&mut self, target: &mut Vec<T>, limit: usize) -> usize {
-        unsafe { self.drain_unchecked(|item| target.push(item), limit) }
+        unsafe { self.drain_to_unchecked(target, limit) }
     }
 }
 
@@ -323,12 +364,7 @@ impl<T> SpscConsumer<T> {
 
     #[inline]
     pub fn drain<F: FnMut(T)>(&mut self, consumer: F) -> usize {
-        let limit = self
-            .inner
-            .producer
-            .tail
-            .load(Ordering::Acquire)
-            .wrapping_sub(self.inner.consumer.head.load(Ordering::Relaxed));
+        let limit = self.inner.len();
         unsafe { self.inner.drain_unchecked(consumer, limit) }
     }
 
@@ -339,7 +375,7 @@ impl<T> SpscConsumer<T> {
 
     #[inline]
     pub fn drain_to(&mut self, target: &mut Vec<T>, limit: usize) -> usize {
-        unsafe { self.inner.drain_unchecked(|item| target.push(item), limit) }
+        unsafe { self.inner.drain_to_unchecked(target, limit) }
     }
 
     #[inline]

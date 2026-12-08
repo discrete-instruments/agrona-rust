@@ -16,8 +16,8 @@ pub const CACHE_LINE_LENGTH: usize = 64;
 
 const HEX_DIGIT_TABLE: &[u8; 16] = b"0123456789abcdef";
 
-const FROM_HEX_DIGIT_TABLE: [u8; 128] = {
-    let mut table = [0u8; 128];
+const FROM_HEX_DIGIT_TABLE: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
     table[b'0' as usize] = 0x00;
     table[b'1' as usize] = 0x01;
     table[b'2' as usize] = 0x02;
@@ -63,11 +63,7 @@ impl BitUtil {
     #[inline]
     pub const fn find_next_positive_power_of_two_i32(value: i32) -> i32 {
         let shift = 32 - value.wrapping_sub(1).leading_zeros();
-        if shift == 32 {
-            1
-        } else {
-            1i32.wrapping_shl(shift)
-        }
+        1i32.wrapping_shl(shift)
     }
 
     /// Finds the next positive power of two for a signed 64-bit integer, preserving Java Agrona's
@@ -75,11 +71,7 @@ impl BitUtil {
     #[inline]
     pub const fn find_next_positive_power_of_two_i64(value: i64) -> i64 {
         let shift = 64 - value.wrapping_sub(1).leading_zeros();
-        if shift == 64 {
-            1
-        } else {
-            1i64.wrapping_shl(shift)
-        }
+        1i64.wrapping_shl(shift)
     }
 
     /// Checked next power of two for `usize` capacities (returns `None` on overflow).
@@ -94,17 +86,21 @@ impl BitUtil {
 
     #[inline]
     pub const fn align_i32(value: i32, alignment: i32) -> i32 {
-        value.wrapping_add(alignment - 1) & !alignment.wrapping_sub(1)
+        let mask = alignment.wrapping_sub(1);
+        value.wrapping_add(mask) & !mask
     }
 
     #[inline]
     pub const fn align_i64(value: i64, alignment: i64) -> i64 {
-        value.wrapping_add(alignment - 1) & !alignment.wrapping_sub(1)
+        let mask = alignment.wrapping_sub(1);
+        value.wrapping_add(mask) & !mask
     }
 
     #[inline]
     pub const fn align_usize(value: usize, alignment: usize) -> usize {
-        (value + (alignment - 1)) & !(alignment - 1)
+        debug_assert!(alignment.is_power_of_two());
+        let mask = alignment.wrapping_sub(1);
+        value.wrapping_add(mask) & !mask
     }
 
     #[inline]
@@ -114,6 +110,11 @@ impl BitUtil {
 
     #[inline]
     pub const fn is_even_i64(value: i64) -> bool {
+        (value & 1) == 0
+    }
+
+    #[inline]
+    pub const fn is_even_usize(value: usize) -> bool {
         (value & 1) == 0
     }
 
@@ -145,7 +146,7 @@ impl BitUtil {
     #[inline]
     pub const fn previous(current: usize, max: usize) -> usize {
         if current == 0 {
-            max - 1
+            max.saturating_sub(1)
         } else {
             current - 1
         }
@@ -188,8 +189,18 @@ impl BitUtil {
 
     pub fn to_hex_bytes_range(buffer: &[u8], offset: usize, length: usize) -> Vec<u8> {
         let slice = &buffer[offset..offset + length];
+        let mut output = vec![0u8; length << 1];
+        for (&b, pair) in slice.iter().zip(output.chunks_exact_mut(2)) {
+            pair[0] = HEX_DIGIT_TABLE[(b >> 4) as usize];
+            pair[1] = HEX_DIGIT_TABLE[(b & 0x0F) as usize];
+        }
+        output
+    }
+
+    pub fn to_hex_str_range(s: &str, offset: usize, length: usize) -> Vec<u8> {
         let mut output = Vec::with_capacity(length << 1);
-        for &b in slice {
+        for ch in s.chars().skip(offset).take(length) {
+            let b = ch as u8;
             output.push(HEX_DIGIT_TABLE[(b >> 4) as usize]);
             output.push(HEX_DIGIT_TABLE[(b & 0x0F) as usize]);
         }
@@ -199,12 +210,11 @@ impl BitUtil {
     pub fn from_hex_bytes(buffer: &[u8]) -> Vec<u8> {
         let len = buffer.len();
         let mut output = Vec::with_capacity(len >> 1);
-        let mut i = 1;
-        while i < len {
-            let hi = FROM_HEX_DIGIT_TABLE[(buffer[i - 1] & 0x7F) as usize] << 4;
-            let lo = FROM_HEX_DIGIT_TABLE[(buffer[i] & 0x7F) as usize];
-            output.push(hi | lo);
-            i += 2;
+        for pair in buffer.chunks_exact(2) {
+            let hi = FROM_HEX_DIGIT_TABLE[pair[0] as usize];
+            let lo = FROM_HEX_DIGIT_TABLE[pair[1] as usize];
+            assert!(hi != 0xFF && lo != 0xFF, "invalid hex byte");
+            output.push((hi << 4) | lo);
         }
         output
     }
@@ -212,21 +222,28 @@ impl BitUtil {
     pub fn from_hex(hex: &str) -> Result<Vec<u8>, AgronaError> {
         let bytes = hex.as_bytes();
         let len = bytes.len();
+        if !Self::is_even_usize(len) {
+            return Err(AgronaError::InvalidArgument(format!(
+                "odd length hex string: len={len}"
+            )));
+        }
         let mut output = Vec::with_capacity(len >> 1);
-        let mut i = 1;
-        while i < len {
-            let b_hi = bytes[i - 1];
-            let b_lo = bytes[i];
-            if !b_hi.is_ascii_hexdigit() || !b_lo.is_ascii_hexdigit() {
+        for (idx, pair) in bytes.chunks_exact(2).enumerate() {
+            let hi = FROM_HEX_DIGIT_TABLE[pair[0] as usize];
+            if hi == 0xFF {
                 return Err(AgronaError::InvalidArgument(format!(
                     "invalid hex string at index {}",
-                    i - 1
+                    idx * 2
                 )));
             }
-            let hi = FROM_HEX_DIGIT_TABLE[b_hi as usize] << 4;
-            let lo = FROM_HEX_DIGIT_TABLE[b_lo as usize];
-            output.push(hi | lo);
-            i += 2;
+            let lo = FROM_HEX_DIGIT_TABLE[pair[1] as usize];
+            if lo == 0xFF {
+                return Err(AgronaError::InvalidArgument(format!(
+                    "invalid hex string at index {}",
+                    idx * 2 + 1
+                )));
+            }
+            output.push((hi << 4) | lo);
         }
         Ok(output)
     }

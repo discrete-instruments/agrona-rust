@@ -1,12 +1,30 @@
+use core::ops::Deref;
 use core::ptr::NonNull;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::buffer::{AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer};
 use crate::error::ErrorHandler;
 
 pub const BLOCK_SIZE: usize = 4 * 1024;
+const ATOMIC_ALIGNMENT: usize = 8;
+static ZERO_BLOCK: [u8; BLOCK_SIZE] = [0u8; BLOCK_SIZE];
+static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+
+#[cfg(unix)]
+#[inline]
+fn os_page_size() -> usize {
+    *PAGE_SIZE.get_or_init(|| {
+        let ps = unsafe { crate::sys::unix::sysconf(crate::sys::unix::_SC_PAGESIZE) };
+        if ps <= 0 {
+            BLOCK_SIZE
+        } else {
+            ps as usize
+        }
+    })
+}
 
 /// Mapping access mode for [`IoUtil`] memory-mapped files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,9 +50,15 @@ unsafe impl Sync for MappedFile {}
 
 impl MappedFile {
     /// Returns an `UnsafeBuffer` view over the mapped region.
+    ///
+    /// # Safety
+    ///
+    /// The returned `UnsafeBuffer` does not carry a lifetime tying it to `self`.
+    /// Caller must ensure `self` outlives all uses of the returned `UnsafeBuffer`
+    /// and never write through the view when `self.is_read_only()` is `true`.
     #[inline]
-    pub fn as_unsafe_buffer(&self) -> UnsafeBuffer {
-        unsafe { UnsafeBuffer::from_raw_parts(self.user_ptr.as_ptr(), self.user_len) }
+    pub unsafe fn as_unsafe_buffer(&self) -> UnsafeBuffer {
+        UnsafeBuffer::from_raw_parts(self.user_ptr.as_ptr(), self.user_len)
     }
 
     #[inline]
@@ -77,26 +101,26 @@ impl MappedFile {
     }
 
     #[cfg(unix)]
-    fn map_fd(fd: std::os::unix::io::RawFd, mode: MapMode, offset: usize, length: usize) -> io::Result<Self> {
+    pub(crate) fn map_fd(
+        fd: std::os::unix::io::RawFd,
+        mode: MapMode,
+        offset: usize,
+        length: usize,
+    ) -> io::Result<Self> {
         let read_only = mode == MapMode::ReadOnly;
         if length == 0 {
+            // SAFETY: `ATOMIC_ALIGNMENT` is a non-zero power of 2 (8).
+            let dangling = unsafe { NonNull::new_unchecked(ATOMIC_ALIGNMENT as *mut u8) };
             return Ok(Self {
-                mapping_ptr: NonNull::dangling(),
+                mapping_ptr: dangling,
                 mapping_len: 0,
-                user_ptr: NonNull::dangling(),
+                user_ptr: dangling,
                 user_len: 0,
                 read_only,
             });
         }
 
-        let page_size = unsafe {
-            let ps = crate::sys::unix::sysconf(crate::sys::unix::_SC_PAGESIZE);
-            if ps <= 0 {
-                BLOCK_SIZE
-            } else {
-                ps as usize
-            }
-        };
+        let page_size = os_page_size();
         let aligned_offset = offset & !(page_size - 1);
         let delta = offset - aligned_offset;
         let mapping_len = length
@@ -181,6 +205,27 @@ impl AtomicBuffer for MappedFile {
     fn raw_ptr(&self) -> *mut u8 {
         self.user_ptr.as_ptr()
     }
+
+    #[inline]
+    fn assert_writable(&self) {
+        assert!(!self.read_only, "cannot mutably access a ReadOnly MappedFile");
+    }
+}
+
+impl AsRef<[u8]> for MappedFile {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Deref for MappedFile {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 /// File system, temporary directory, and memory-mapped file utilities matching `org.agrona.IoUtil`.
@@ -191,10 +236,9 @@ impl IoUtil {
 
     /// Fills `[position .. position + length]` of `file` with `value` in 4096-byte blocks.
     pub fn fill(file: &mut File, position: u64, mut length: usize, value: u8) -> io::Result<()> {
-        let zero_block = [0u8; BLOCK_SIZE];
         let custom_block;
-        let block = if value == 0 {
-            &zero_block
+        let block: &[u8; BLOCK_SIZE] = if value == 0 {
+            &ZERO_BLOCK
         } else {
             custom_block = [value; BLOCK_SIZE];
             &custom_block
@@ -270,6 +314,16 @@ impl IoUtil {
                     fs::remove_file(path)?;
                 }
                 Ok(true)
+            }
+        }
+    }
+
+    pub fn delete_if_exists_with_handler(path: &Path, error_handler: &dyn ErrorHandler) -> bool {
+        match Self::delete_if_exists(path) {
+            Ok(deleted) => deleted,
+            Err(err) => {
+                error_handler.on_error(&err);
+                false
             }
         }
     }
@@ -391,6 +445,15 @@ impl IoUtil {
             opts.write(true);
         }
         let f = opts.open(file)?;
+        if mode == MapMode::ReadWrite {
+            let required_len = offset
+                .checked_add(length)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap length overflow"))?
+                as u64;
+            if f.metadata()?.len() < required_len {
+                f.set_len(required_len)?;
+            }
+        }
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -406,7 +469,7 @@ impl IoUtil {
         }
     }
 
-    fn check_file_exists(file: &Path) -> io::Result<()> {
+    pub fn check_file_exists(file: &Path) -> io::Result<()> {
         if !file.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,

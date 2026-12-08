@@ -128,17 +128,22 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimCounterMap<K, V> {
             value != self.initial_value,
             "cannot accept initial_value as a mapped value"
         );
-        let mask = self.mask();
+        let mut mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
             let (k, v) = unsafe { *self.entries.get_unchecked(index) };
             if v == self.initial_value {
+                if self.size + 1 > self.resize_threshold {
+                    self.increase_capacity();
+                    mask = self.mask();
+                    index = key.hash_masked(mask);
+                    while unsafe { self.entries.get_unchecked(index).1 } != self.initial_value {
+                        index = (index + 1) & mask;
+                    }
+                }
                 unsafe { *self.entries.get_unchecked_mut(index) = (key, value) };
                 self.size += 1;
-                if self.size > self.resize_threshold {
-                    self.increase_capacity();
-                }
                 return self.initial_value;
             }
             if k == key {
@@ -180,18 +185,23 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimCounterMap<K, V> {
             return self.get(key);
         }
 
-        let mask = self.mask();
+        let mut mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
             let (k, old_val) = unsafe { *self.entries.get_unchecked(index) };
             if old_val == self.initial_value {
                 let new_val = old_val.wrapping_add_prim(amount);
+                if self.size + 1 > self.resize_threshold {
+                    self.increase_capacity();
+                    mask = self.mask();
+                    index = key.hash_masked(mask);
+                    while unsafe { self.entries.get_unchecked(index).1 } != self.initial_value {
+                        index = (index + 1) & mask;
+                    }
+                }
                 unsafe { *self.entries.get_unchecked_mut(index) = (key, new_val) };
                 self.size += 1;
-                if self.size > self.resize_threshold {
-                    self.increase_capacity();
-                }
                 return self.initial_value;
             }
             if k == key {
@@ -210,7 +220,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimCounterMap<K, V> {
     }
 
     pub fn compute_if_absent<F: FnOnce(K) -> V>(&mut self, key: K, mapping_fn: F) -> V {
-        let mask = self.mask();
+        let mut mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
@@ -218,11 +228,16 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimCounterMap<K, V> {
             if v == self.initial_value {
                 let val = mapping_fn(key);
                 if val != self.initial_value {
+                    if self.size + 1 > self.resize_threshold {
+                        self.increase_capacity();
+                        mask = self.mask();
+                        index = key.hash_masked(mask);
+                        while unsafe { self.entries.get_unchecked(index).1 } != self.initial_value {
+                            index = (index + 1) & mask;
+                        }
+                    }
                     unsafe { *self.entries.get_unchecked_mut(index) = (key, val) };
                     self.size += 1;
-                    if self.size > self.resize_threshold {
-                        self.increase_capacity();
-                    }
                 }
                 return val;
             }
@@ -264,9 +279,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimCounterMap<K, V> {
                 break;
             }
             let hash = k.hash_masked(mask);
-            if (index < hash && (hash <= delete_index || delete_index <= index))
-                || (hash <= delete_index && delete_index <= index)
-            {
+            if (delete_index.wrapping_sub(hash) & mask) < (index.wrapping_sub(hash) & mask) {
                 unsafe {
                     *self.entries.get_unchecked_mut(delete_index) = (k, v);
                     self.entries.get_unchecked_mut(index).1 = self.initial_value;
@@ -285,10 +298,30 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimCounterMap<K, V> {
         }
     }
 
-    pub fn compact(&mut self) {
-        let ideal = ((self.size as f64) * (1.0_f64 / self.load_factor as f64)).round() as usize;
-        let new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.size.saturating_add(additional);
+        if needed > self.resize_threshold {
+            let ideal = ((needed as f64) / (self.load_factor as f64)).ceil() as usize;
+            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
+                ideal.max(Self::MIN_CAPACITY),
+            )
             .expect("capacity overflow");
+            while ((new_cap as f32 * self.load_factor) as usize) < needed {
+                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+            }
+            if new_cap > self.entries.len() {
+                self.rehash(new_cap);
+            }
+        }
+    }
+
+    pub fn compact(&mut self) {
+        let ideal = ((self.size as f64) / (self.load_factor as f64)).ceil() as usize;
+        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
+            .expect("capacity overflow");
+        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
+            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
+        }
         if new_cap < self.entries.len() {
             self.rehash(new_cap);
         }
@@ -367,6 +400,16 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Default for Prim2PrimCounterMap<K, V> {
         Self::new(V::ZERO)
     }
 }
+
+impl<K: PrimitiveInt, V: PrimitiveInt> PartialEq for Prim2PrimCounterMap<K, V> {
+    fn eq(&self, other: &Self) -> bool {
+        self.size == other.size
+            && self.initial_value == other.initial_value
+            && self.iter().all(|(k, v)| other.get(k) == v)
+    }
+}
+
+impl<K: PrimitiveInt, V: PrimitiveInt> Eq for Prim2PrimCounterMap<K, V> {}
 
 impl<K: PrimitiveInt + fmt::Debug, V: PrimitiveInt + fmt::Debug> fmt::Debug
     for Prim2PrimCounterMap<K, V>

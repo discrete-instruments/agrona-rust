@@ -126,7 +126,8 @@ fn test_many_to_one_ring_buffer_unblock_and_zeroing() {
 fn test_broadcast_wrap_lapping_and_copy_receiver() {
     let cap = 64usize;
     let buf = AlignedBuffer::new(cap + BroadcastBufferDescriptor::TRAILER_LENGTH);
-    let view = buf.as_unsafe_buffer();
+    // SAFETY: `buf` lives inside `tx` / test scope and outlives `rx`.
+    let view = unsafe { buf.as_unsafe_buffer() };
     let mut tx = BroadcastTransmitter::new(buf).unwrap();
     let rx = BroadcastReceiver::new(view).unwrap();
     let mut copy_rx = CopyBroadcastReceiver::new(rx);
@@ -379,7 +380,8 @@ fn test_clocks_idle_strategies_snowflake_affinity_and_agents() {
         errs_c.fetch_add(1, Ordering::Relaxed);
     }));
     let c_buf = AlignedBuffer::new(128);
-    let counter = Arc::new(AtomicCounter::new(c_buf.as_unsafe_buffer(), 0).unwrap());
+    // SAFETY: `c_buf` outlives `counter`.
+    let counter = Arc::new(AtomicCounter::new(unsafe { c_buf.as_unsafe_buffer() }, 0).unwrap());
     let counted_eh = Arc::new(CountedErrorHandler::new(Arc::clone(&eh), Arc::clone(&counter)));
 
     struct TermAgent;
@@ -593,4 +595,132 @@ fn test_error_log_counters_ring_alignment_and_agent_close_barrier() {
     exit_close.wait();
     runner.close();
     assert!(runner.is_closed());
+}
+
+#[test]
+fn test_phase5_queues_agent_runner_and_error_log() {
+    use agrona::concurrent::errors::{ErrorCharset, ErrorConsumer};
+    use agrona::concurrent::queues::{
+        ManyToManyConcurrentArrayQueue, ManyToOneConcurrentArrayQueue, OneToOneConcurrentArrayQueue,
+    };
+
+    // 1. SPSC partial drain_unchecked updates tail_cache so subsequent poll_unchecked succeeds.
+    let mut spsc = OneToOneConcurrentArrayQueue::new(8);
+    for i in 0..5 {
+        spsc.offer(i).unwrap();
+    }
+    let mut drained = Vec::new();
+    let n = unsafe { spsc.drain_unchecked(|v| drained.push(v), 2) };
+    assert_eq!(n, 2);
+    assert_eq!(drained, vec![0, 1]);
+    assert_eq!(spsc.poll(), Some(2));
+    assert_eq!(spsc.poll(), Some(3));
+    assert_eq!(spsc.poll(), Some(4));
+    assert_eq!(spsc.poll(), None);
+
+    // 2. MPSC wrap-around near-empty offer/poll & batched drain_unchecked.
+    let mut mpsc = ManyToOneConcurrentArrayQueue::new(4);
+    for round in 0..10 {
+        assert!(mpsc.offer(round).is_ok());
+        assert_eq!(mpsc.poll(), Some(round));
+    }
+    for i in 0..4 {
+        mpsc.offer(i).unwrap();
+    }
+    let mut mpsc_drained = Vec::new();
+    assert_eq!(unsafe { mpsc.drain_unchecked(|v| mpsc_drained.push(v), 3) }, 3);
+    assert_eq!(mpsc_drained, vec![0, 1, 2]);
+    assert_eq!(mpsc.poll(), Some(3));
+
+    // 3. MPMC peek, clear_shared, drain_all_shared, drain_to_shared
+    let mut mpmc = ManyToManyConcurrentArrayQueue::new(16);
+    mpmc.offer(10).unwrap();
+    mpmc.offer(20).unwrap();
+    mpmc.offer(30).unwrap();
+    assert_eq!(mpmc.peek(), Some(&10));
+    let mut target = Vec::new();
+    assert_eq!(mpmc.drain_to_shared(&mut target, 2), 2);
+    assert_eq!(target, vec![10, 20]);
+    let mut rest = Vec::new();
+    assert_eq!(mpmc.drain_all_shared(|v| rest.push(v)), 1);
+    assert_eq!(rest, vec![30]);
+    mpmc.offer(99).unwrap();
+    assert_eq!(mpmc.clear_shared(), 1);
+    assert!(mpmc.is_empty());
+
+    // 4. DistinctErrorLog with ErrorCharset + ErrorConsumer + key collision guard
+    let clock = Arc::new(CachedEpochClock::new());
+    clock.update(500);
+    let err_log = DistinctErrorLog::with_clock_and_charset(
+        AlignedBuffer::new(2048),
+        Arc::clone(&clock),
+        ErrorCharset::Ascii,
+    )
+    .unwrap();
+    assert!(err_log.record_message("boom-1"));
+    assert!(err_log.record_message("boom-1"));
+    #[derive(Debug)]
+    struct CustomErr;
+    impl core::fmt::Display for CustomErr {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.write_str("boom-1")
+        }
+    }
+    impl std::error::Error for CustomErr {}
+    assert!(err_log.record(&CustomErr));
+
+    struct VecConsumer<'a>(&'a mut Vec<(i32, i64, i64, String)>);
+    impl ErrorConsumer for VecConsumer<'_> {
+        fn accept(&mut self, count: i32, first_ts: i64, last_ts: i64, encoded_error: &str) {
+            self.0.push((count, first_ts, last_ts, encoded_error.to_string()));
+        }
+    }
+    let mut vc_out = Vec::new();
+    let entries = ErrorLogReader::read_with_consumer(err_log.buffer(), 0, VecConsumer(&mut vc_out));
+    assert_eq!(entries, 2);
+    assert_eq!(vc_out[0].0, 2);
+    assert_eq!(vc_out[0].3, "boom-1");
+    assert_eq!(vc_out[1].0, 1);
+
+    // 5. AgentRunner panic in on_close still marks is_closed + DynamicCompositeAgentController
+    struct PanicCloseAgent;
+    impl Agent for PanicCloseAgent {
+        fn do_work(&mut self) -> Result<i32, AgentError> {
+            Err(AgentError::termination(true, "stop"))
+        }
+        fn on_close(&mut self) -> Result<(), AgentError> {
+            panic!("boom on close");
+        }
+        fn role_name(&self) -> &str {
+            "panic-close"
+        }
+    }
+    let eh = Arc::new(FnErrorHandler::new(|_| {}));
+    let panic_runner = AgentRunner::start_on_thread(PanicCloseAgent, NoOpIdleStrategy, eh.clone(), None).unwrap();
+    panic_runner.close();
+    assert!(panic_runner.is_closed());
+
+    let mut dca = DynamicCompositeAgent::empty("dyn");
+    let ctrl = dca.controller();
+    assert_eq!(ctrl.status(), DynamicAgentStatus::Init);
+    assert!(dca.initial_agent_ids().is_empty());
+    dca.on_start().unwrap();
+    assert_eq!(ctrl.status(), DynamicAgentStatus::Active);
+    struct Child;
+    impl Agent for Child {
+        fn do_work(&mut self) -> Result<i32, AgentError> {
+            Ok(1)
+        }
+        fn role_name(&self) -> &str {
+            "child"
+        }
+    }
+    let id = ctrl.try_add(Box::new(Child)).unwrap().unwrap();
+    assert_eq!(dca.do_work().unwrap(), 1);
+    assert!(ctrl.has_add_agent_completed().unwrap());
+    assert!(ctrl.try_remove(id).unwrap());
+    let _ = dca.do_work().unwrap();
+    assert!(ctrl.has_remove_agent_completed().unwrap());
+    dca.on_close().unwrap();
+    assert_eq!(ctrl.status(), DynamicAgentStatus::Closed);
 }

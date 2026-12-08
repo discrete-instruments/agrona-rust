@@ -2,6 +2,7 @@ use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use core::time::Duration;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+#[cfg(not(unix))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::concurrent::CachePadded;
@@ -101,36 +102,96 @@ impl<F: Fn() -> i64 + Send + Sync> NanoClock for FnClock<F> {
     }
 }
 
+impl<F: Fn() -> i64 + Send + Sync> EpochMicroClock for FnClock<F> {
+    #[inline]
+    fn micro_time(&self) -> i64 {
+        (self.0)()
+    }
+}
+
+impl<F: Fn() -> i64 + Send + Sync> EpochNanoClock for FnClock<F> {
+    #[inline]
+    fn nano_time(&self) -> i64 {
+        (self.0)()
+    }
+}
+
 /// High-resolution wall-clock helpers matching `org.agrona.concurrent.HighResolutionClock`.
 pub struct HighResolutionClock;
 
 impl HighResolutionClock {
+    #[cfg(unix)]
+    #[inline]
+    fn realtime_timespec() -> crate::sys::unix::Timespec {
+        let mut ts = crate::sys::unix::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe {
+            let _ = crate::sys::unix::clock_gettime(crate::sys::unix::CLOCK_REALTIME, &mut ts);
+        }
+        ts
+    }
+
     #[inline]
     pub fn epoch_millis() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
+        #[cfg(unix)]
+        #[allow(clippy::unnecessary_cast)]
+        {
+            let ts = Self::realtime_timespec();
+            (ts.tv_sec as i64)
+                .wrapping_mul(1_000)
+                .wrapping_add((ts.tv_nsec as i64) / 1_000_000)
+        }
+        #[cfg(not(unix))]
+        {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        }
     }
 
     #[inline]
     pub fn epoch_micros() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| (d.as_secs() as i64) * 1_000_000 + (d.subsec_nanos() as i64) / 1_000)
-            .unwrap_or(0)
+        #[cfg(unix)]
+        #[allow(clippy::unnecessary_cast)]
+        {
+            let ts = Self::realtime_timespec();
+            (ts.tv_sec as i64)
+                .wrapping_mul(1_000_000)
+                .wrapping_add((ts.tv_nsec as i64) / 1_000)
+        }
+        #[cfg(not(unix))]
+        {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| (d.as_secs() as i64) * 1_000_000 + (d.subsec_nanos() as i64) / 1_000)
+                .unwrap_or(0)
+        }
     }
 
     #[inline]
     pub fn epoch_nanos() -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| {
-                (d.as_secs() as i64)
-                    .wrapping_mul(1_000_000_000)
-                    .wrapping_add(d.subsec_nanos() as i64)
-            })
-            .unwrap_or(0)
+        #[cfg(unix)]
+        #[allow(clippy::unnecessary_cast)]
+        {
+            let ts = Self::realtime_timespec();
+            (ts.tv_sec as i64)
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(ts.tv_nsec as i64)
+        }
+        #[cfg(not(unix))]
+        {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| {
+                    (d.as_secs() as i64)
+                        .wrapping_mul(1_000_000_000)
+                        .wrapping_add(d.subsec_nanos() as i64)
+                })
+                .unwrap_or(0)
+        }
     }
 }
 
@@ -150,6 +211,10 @@ impl EpochClock for SystemEpochClock {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemEpochMicroClock;
+
+impl SystemEpochMicroClock {
+    pub const INSTANCE: Self = Self;
+}
 
 impl EpochMicroClock for SystemEpochMicroClock {
     #[inline]
@@ -172,12 +237,30 @@ impl EpochNanoClock for SystemEpochNanoClock {
     }
 }
 
+#[cfg(not(unix))]
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
 #[inline]
 fn monotonic_nanos() -> i64 {
-    let origin = MONOTONIC_ORIGIN.get_or_init(Instant::now);
-    Instant::now().saturating_duration_since(*origin).as_nanos() as i64
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    {
+        let mut ts = crate::sys::unix::Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        unsafe {
+            let _ = crate::sys::unix::clock_gettime(crate::sys::unix::CLOCK_MONOTONIC, &mut ts);
+        }
+        (ts.tv_sec as i64)
+            .wrapping_mul(1_000_000_000)
+            .wrapping_add(ts.tv_nsec as i64)
+    }
+    #[cfg(not(unix))]
+    {
+        let origin = MONOTONIC_ORIGIN.get_or_init(Instant::now);
+        Instant::now().saturating_duration_since(*origin).as_nanos() as i64
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -224,7 +307,7 @@ impl CachedEpochClock {
 impl EpochClock for CachedEpochClock {
     #[inline]
     fn time(&self) -> i64 {
-        self.time_ms.load(Ordering::SeqCst)
+        self.time_ms.load(Ordering::Acquire)
     }
 }
 
@@ -258,20 +341,24 @@ impl CachedNanoClock {
 impl NanoClock for CachedNanoClock {
     #[inline]
     fn nano_time(&self) -> i64 {
-        self.time_ns.load(Ordering::SeqCst)
+        self.time_ns.load(Ordering::Acquire)
     }
 }
 
-/// Epoch nanosecond clock calibrated from monotonic `Instant` samples using a lock-free
-/// seqlock snapshot (zero heap allocations on resample).
+struct SeqlockSnapshot {
+    version: AtomicU64,
+    initial_epoch_ns: AtomicI64,
+    initial_mono_ns: AtomicI64,
+    within_threshold: AtomicBool,
+}
+
+/// Epoch nanosecond clock calibrated from monotonic `CLOCK_MONOTONIC` samples using a lock-free
+/// single-cache-line seqlock snapshot (zero heap allocations on resample).
 pub struct OffsetEpochNanoClock {
     max_measurement_retries: usize,
     measurement_threshold_ns: i64,
     resample_interval_ns: i64,
-    version: CachePadded<AtomicU64>,
-    initial_epoch_ns: AtomicI64,
-    initial_mono_ns: AtomicI64,
-    within_threshold: AtomicBool,
+    snapshot: CachePadded<SeqlockSnapshot>,
     sample_lock: Mutex<()>,
 }
 
@@ -297,18 +384,19 @@ impl OffsetEpochNanoClock {
             max_measurement_retries,
             measurement_threshold_ns,
             resample_interval_ns,
-            version: CachePadded::new(AtomicU64::new(0)),
-            initial_epoch_ns: AtomicI64::new(0),
-            initial_mono_ns: AtomicI64::new(0),
-            within_threshold: AtomicBool::new(false),
+            snapshot: CachePadded::new(SeqlockSnapshot {
+                version: AtomicU64::new(0),
+                initial_epoch_ns: AtomicI64::new(0),
+                initial_mono_ns: AtomicI64::new(0),
+                within_threshold: AtomicBool::new(false),
+            }),
             sample_lock: Mutex::new(()),
         };
         clock.sample();
         clock
     }
 
-    pub fn sample(&self) {
-        let _guard = self.sample_lock.lock().expect("poisoned OffsetEpochNanoClock");
+    fn sample_locked(&self) {
         let mut best_window = i64::MAX;
         let mut best_epoch_ns = 0i64;
         let mut best_mono_ns = 0i64;
@@ -316,48 +404,59 @@ impl OffsetEpochNanoClock {
 
         for _ in 0..self.max_measurement_retries {
             let first = monotonic_nanos();
-            let millis = HighResolutionClock::epoch_millis();
+            let epoch_ns = HighResolutionClock::epoch_nanos();
             let second = monotonic_nanos();
             let window = second - first;
 
             if window < self.measurement_threshold_ns {
-                best_epoch_ns = millis.saturating_mul(1_000_000);
+                best_epoch_ns = epoch_ns;
                 best_mono_ns = first + ((second - first) >> 1);
                 met_threshold = true;
                 break;
             } else if window < best_window {
                 best_window = window;
-                best_epoch_ns = millis.saturating_mul(1_000_000);
+                best_epoch_ns = epoch_ns;
                 best_mono_ns = first + ((second - first) >> 1);
             }
         }
 
-        let v = self.version.load(Ordering::Relaxed);
-        self.version.store(v + 1, Ordering::Release);
-        core::sync::atomic::fence(Ordering::SeqCst);
-        self.initial_epoch_ns.store(best_epoch_ns, Ordering::Relaxed);
-        self.initial_mono_ns.store(best_mono_ns, Ordering::Relaxed);
-        self.within_threshold.store(met_threshold, Ordering::Relaxed);
-        self.version.store(v + 2, Ordering::Release);
+        let v = self.snapshot.version.load(Ordering::Relaxed);
+        self.snapshot.version.store(v + 1, Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Release);
+        self.snapshot
+            .initial_epoch_ns
+            .store(best_epoch_ns, Ordering::Relaxed);
+        self.snapshot
+            .initial_mono_ns
+            .store(best_mono_ns, Ordering::Relaxed);
+        self.snapshot
+            .within_threshold
+            .store(met_threshold, Ordering::Relaxed);
+        self.snapshot.version.store(v + 2, Ordering::Release);
+    }
+
+    pub fn sample(&self) {
+        let _guard = self.sample_lock.lock().expect("poisoned OffsetEpochNanoClock");
+        self.sample_locked();
     }
 
     #[inline]
     pub fn is_within_threshold(&self) -> bool {
-        self.within_threshold.load(Ordering::Acquire)
+        self.snapshot.within_threshold.load(Ordering::Acquire)
     }
 
     #[inline]
     fn read_snapshot(&self) -> (i64, i64) {
         loop {
-            let v1 = self.version.load(Ordering::Acquire);
+            let v1 = self.snapshot.version.load(Ordering::Acquire);
             if (v1 & 1) != 0 {
                 ThreadHints::on_spin_wait();
                 continue;
             }
-            let epoch_ns = self.initial_epoch_ns.load(Ordering::Relaxed);
-            let mono_ns = self.initial_mono_ns.load(Ordering::Relaxed);
+            let epoch_ns = self.snapshot.initial_epoch_ns.load(Ordering::Relaxed);
+            let mono_ns = self.snapshot.initial_mono_ns.load(Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::Acquire);
-            if self.version.load(Ordering::Relaxed) == v1 {
+            if self.snapshot.version.load(Ordering::Relaxed) == v1 {
                 return (epoch_ns, mono_ns);
             }
         }
@@ -373,18 +472,26 @@ impl Default for OffsetEpochNanoClock {
 impl EpochNanoClock for OffsetEpochNanoClock {
     #[inline]
     fn nano_time(&self) -> i64 {
-        let (mut epoch_ns, mut mono_ns) = self.read_snapshot();
-        let mut adj = monotonic_nanos() - mono_ns;
+        let (epoch_ns, mono_ns) = self.read_snapshot();
+        let now_mono = monotonic_nanos();
+        let adj = now_mono - mono_ns;
 
-        if adj < 0 || adj > self.resample_interval_ns {
-            self.sample();
-            let snap = self.read_snapshot();
-            epoch_ns = snap.0;
-            mono_ns = snap.1;
-            adj = (monotonic_nanos() - mono_ns).max(0);
+        if adj >= 0 && adj <= self.resample_interval_ns {
+            return epoch_ns.wrapping_add(adj);
         }
 
-        epoch_ns.wrapping_add(adj)
+        let _guard = self.sample_lock.lock().expect("poisoned OffsetEpochNanoClock");
+        let (cur_epoch, cur_mono) = self.read_snapshot();
+        let check_adj = monotonic_nanos() - cur_mono;
+        let (final_epoch, final_mono) =
+            if check_adj < 0 || check_adj > self.resample_interval_ns {
+                self.sample_locked();
+                self.read_snapshot()
+            } else {
+                (cur_epoch, cur_mono)
+            };
+        let final_adj = (monotonic_nanos() - final_mono).max(0);
+        final_epoch.wrapping_add(final_adj)
     }
 }
 

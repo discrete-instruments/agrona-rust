@@ -596,3 +596,119 @@ fn test_entry_apis_single_probe_compute_retain_and_cache_padded_alignment() {
     }
     assert_eq!(live.load(Ordering::Relaxed), 0, "Entry/retain leaked Tracked objects");
 }
+
+#[test]
+fn test_phase5_compact_panic_drop_lru_and_into_iter() {
+    use core::hash::Hash as CoreHash;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    // 1. compact() exact threshold with lf=0.65 and size=21 across maps & sets
+    let mut i2i = Int2IntHashMap::with_capacity(16, 0.65, -1).unwrap();
+    let mut i2o = Int2ObjectHashMap::with_capacity(16, 0.65).unwrap();
+    let mut iset = IntHashSet::with_capacity(16, 0.65).unwrap();
+    let mut o2o = Object2ObjectHashMap::with_capacity(16, 0.65).unwrap();
+    let mut oset = ObjectHashSet::with_capacity(16, 0.65).unwrap();
+    let mut o2i = Object2IntHashMap::with_capacity(16, 0.65, -1).unwrap();
+    for k in 1..=21i32 {
+        i2i.put(k, k);
+        i2o.put(k, k);
+        iset.add(k);
+        o2o.put(k, k);
+        oset.add(k);
+        o2i.put(k, k);
+    }
+    i2i.compact();
+    i2o.compact();
+    iset.compact();
+    o2o.compact();
+    oset.compact();
+    o2i.compact();
+    // For cap=32, lf=0.65 -> threshold=20 < 21, so compact() must keep capacity >= 64.
+    assert!(i2i.capacity() >= 64);
+    assert!(i2o.capacity() >= 64);
+    assert!(iset.capacity() >= 64);
+    assert!(o2o.capacity() >= 64);
+    assert!(oset.capacity() >= 64);
+    assert!(o2i.capacity() >= 64);
+    // Removing 1 entry -> len=20 <= 20 allows compact() to shrink cleanly to 32.
+    i2i.remove(1);
+    i2i.compact();
+    assert_eq!(i2i.capacity(), 32);
+
+    // 2. Panic-safe Drop guards in clear/remove/retain/rehash
+    #[derive(Debug)]
+    struct PanicDrop {
+        id: i32,
+        panic_on: i32,
+        drops: Arc<AtomicUsize>,
+    }
+    impl PartialEq for PanicDrop {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+    impl Eq for PanicDrop {}
+    impl CoreHash for PanicDrop {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+    impl Drop for PanicDrop {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            if self.id == self.panic_on {
+                panic!("deliberate drop panic on id={}", self.id);
+            }
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut map_p = Object2ObjectHashMap::with_capacity(8, 0.65).unwrap();
+    for id in 0..4 {
+        map_p.put(
+            PanicDrop { id, panic_on: -1, drops: Arc::clone(&drops) },
+            PanicDrop { id, panic_on: 1, drops: Arc::clone(&drops) },
+        );
+    }
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        map_p.clear();
+    }));
+    assert!(res.is_err());
+    // Dropping remaining partially-cleared map must drop remaining items without double-free.
+    drop(map_p);
+    assert_eq!(drops.load(Ordering::Relaxed), 8);
+
+    // 3. PrimLruCache O(1) eviction & capacity=1 edge case
+    assert!(IntLruCache::try_new(0, Some, |_| {}).is_err());
+    let evicted = Rc::new(RefCell::new(Vec::new()));
+    let ev1 = Rc::clone(&evicted);
+    let mut lru1 = IntLruCache::try_new(1, |k| Some(k * 10), move |v| ev1.borrow_mut().push(v)).unwrap();
+    assert_eq!(lru1.lookup(1), Some(&10));
+    assert_eq!(lru1.lookup(1), Some(&10));
+    assert_eq!(lru1.lookup(2), Some(&20));
+    assert_eq!(*evicted.borrow(), vec![10]);
+
+    let ev2 = Rc::clone(&evicted);
+    ev2.borrow_mut().clear();
+    let mut lru3 = IntLruCache::try_new(3, |k| Some(k * 10), move |v| ev2.borrow_mut().push(v)).unwrap();
+    assert_eq!(lru3.lookup(1), Some(&10));
+    assert_eq!(lru3.lookup(2), Some(&20));
+    assert_eq!(lru3.lookup(3), Some(&30));
+    assert_eq!(lru3.lookup(1), Some(&10)); // promotes 1 to MRU; 2 becomes LRU
+    assert_eq!(lru3.lookup(4), Some(&40)); // evicts 2
+    assert_eq!(*evicted.borrow(), vec![20]);
+
+    // 4. Object2ObjectHashMap::into_iter partial consumption cleanup
+    let live = Arc::new(AtomicUsize::new(0));
+    {
+        let mut o2o_own = Object2ObjectHashMap::with_capacity(8, 0.65).unwrap();
+        for i in 0..6 {
+            o2o_own.put(Tracked::new(i, &live), Tracked::new(i + 100, &live));
+        }
+        let mut it = o2o_own.into_iter();
+        let _ = it.next();
+        let _ = it.next();
+        drop(it);
+    }
+    assert_eq!(live.load(Ordering::Relaxed), 0);
+}

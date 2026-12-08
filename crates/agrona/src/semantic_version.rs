@@ -49,6 +49,20 @@ impl SemanticVersion {
     }
 }
 
+impl From<SemanticVersion> for i32 {
+    #[inline]
+    fn from(v: SemanticVersion) -> Self {
+        v.0
+    }
+}
+
+impl From<i32> for SemanticVersion {
+    #[inline]
+    fn from(v: i32) -> Self {
+        Self(v)
+    }
+}
+
 impl fmt::Display for SemanticVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
