@@ -221,6 +221,78 @@ pub(crate) unsafe fn zero_atomic_i32(dst: *mut u8, byte_len: usize) {
     }
 }
 
+/// Writes `src` using 8-byte `AtomicI64::store(..., Relaxed)` chunks on 64-bit atomic targets,
+/// falling back to `put_bytes_atomic_i32_padded` for the remaining `< 8` bytes (and zero-padding up
+/// to a 4-byte boundary).
+///
+/// # Safety
+/// `dst` must be 8-byte aligned and valid for atomic writes across `(src.len() + 3) & !3` bytes,
+/// with exclusive writer ownership of any trailing padding bytes and no concurrent unsynchronized
+/// mixed-size atomic accesses.
+#[inline]
+pub(crate) unsafe fn put_bytes_atomic_i64_padded(dst: *mut u8, src: &[u8]) {
+    #[cfg(target_has_atomic = "64")]
+    {
+        let len = src.len();
+        let full = len & !7;
+        let src_ptr = src.as_ptr();
+        let mut i = 0usize;
+        while i < full {
+            let word = core::ptr::read_unaligned(src_ptr.add(i) as *const i64);
+            (&*(dst.add(i) as *const AtomicI64)).store(word, AtomicOrd::Relaxed);
+            i += 8;
+        }
+        if i < len {
+            put_bytes_atomic_i32_padded(dst.add(i), &src[i..]);
+        }
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        put_bytes_atomic_i32_padded(dst, src);
+    }
+}
+
+/// Reads `len` bytes from `src` into raw pointer `dst` using 8-byte `AtomicI64::load(..., Relaxed)`
+/// chunks on 64-bit atomic targets, followed by 4-byte `AtomicI32` / tail copies.
+///
+/// # Safety
+/// - `src` must be 8-byte aligned and valid for atomic reads across `(len + 3) & !3` bytes with no
+///   concurrent unsynchronized mixed-size atomic writes.
+/// - `dst` must be valid for unaligned writes of `len` bytes (may point to uninitialized memory).
+#[inline]
+pub(crate) unsafe fn get_bytes_atomic_i64_raw(src: *const u8, dst: *mut u8, len: usize) {
+    let mut i = 0usize;
+    #[cfg(target_has_atomic = "64")]
+    {
+        let full = len & !7;
+        while i < full {
+            let word = (&*(src.add(i) as *const AtomicI64)).load(AtomicOrd::Relaxed);
+            core::ptr::write_unaligned(dst.add(i) as *mut i64, word);
+            i += 8;
+        }
+    }
+    #[cfg(not(target_has_atomic = "64"))]
+    {
+        let full = len & !3;
+        while i < full {
+            let word = (&*(src.add(i) as *const AtomicI32)).load(AtomicOrd::Relaxed);
+            core::ptr::write_unaligned(dst.add(i) as *mut i32, word);
+            i += 4;
+        }
+    }
+    if i + 4 <= len {
+        let word = (&*(src.add(i) as *const AtomicI32)).load(AtomicOrd::Relaxed);
+        core::ptr::write_unaligned(dst.add(i) as *mut i32, word);
+        i += 4;
+    }
+    let rem = len - i;
+    if rem != 0 {
+        let word = (&*(src.add(i) as *const AtomicI32)).load(AtomicOrd::Relaxed);
+        let tail = word.to_ne_bytes();
+        core::ptr::copy_nonoverlapping(tail.as_ptr(), dst.add(i), rem);
+    }
+}
+
 /// Compares two byte slices using Java Agrona's signed byte ordering (`Byte.compare`) with
 /// 8-byte `u64` comparisons and a pointer-equality fast path.
 #[inline]

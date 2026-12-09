@@ -4,25 +4,25 @@ version = 3
 
 [[package]]
 name = "agrona"
-version = "3.0.0"
+version = "3.0.1"
 
 [[package]]
 name = "agrona-benchmarks"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "agrona",
 ]
 
 [[package]]
 name = "agrona-cli"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "agrona",
 ]
 
 [[package]]
 name = "agrona-concurrency-tests"
-version = "3.0.0"
+version = "3.0.1"
 dependencies = [
  "agrona",
 ]

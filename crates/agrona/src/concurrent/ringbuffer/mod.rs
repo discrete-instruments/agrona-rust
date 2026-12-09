@@ -1,4 +1,5 @@
 use alloc::{format, string::ToString, vec::Vec};
+use core::mem::MaybeUninit;
 use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicI64, Ordering};
 
 #[inline(always)]
@@ -40,10 +41,10 @@ unsafe fn cas_i64_acqrel(ptr: *mut u8, offset: usize, expected: i64, update: i64
 
 use crate::bit_util::{BitUtil, CACHE_LINE_LENGTH, SIZE_OF_INT};
 use crate::buffer::{
-    get_bytes_atomic_i32, put_bytes_atomic_i32_padded, zero_atomic_i32, AtomicBuffer, DirectBuffer,
-    UnsafeBuffer, UnsafeBufferRef,
+    get_bytes_atomic_i64_raw, put_bytes_atomic_i64_padded, zero_atomic_i32, AtomicBuffer,
+    DirectBuffer, UnsafeBuffer, UnsafeBufferRef,
 };
-use crate::concurrent::{Action, ControlledMessageHandler, MessageHandler};
+use crate::concurrent::{Action, CachePadded, ControlledMessageHandler, MessageHandler};
 use crate::error::AgronaError;
 
 /// Off-heap trailer layout descriptors matching `org.agrona.concurrent.ringbuffer.RingBufferDescriptor`.
@@ -287,7 +288,7 @@ impl<'a, R: RingBuffer + ?Sized> RingBufferClaim<'a, R> {
         }
         if rel_offset == 0 && src.len() == self.length {
             // SAFETY: `self.offset` is 8-byte aligned and the claim holds `align(HEADER + len, 8)` bytes.
-            unsafe { put_bytes_atomic_i32_padded(self.buffer.raw_ptr().add(self.offset), src) };
+            unsafe { put_bytes_atomic_i64_padded(self.buffer.raw_ptr().add(self.offset), src) };
         } else {
             self.buffer.put_bytes_relaxed(self.offset + rel_offset, src);
         }
@@ -339,16 +340,20 @@ impl<R: RingBuffer + ?Sized> Drop for RingBufferClaim<'_, R> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn panic_concurrent_access(role: &str) -> ! {
+    panic!("concurrent {role} access on single-{role} ring buffer is forbidden");
+}
+
 struct ActiveGuard<'a>(&'a AtomicBool);
 
 impl<'a> ActiveGuard<'a> {
     #[inline]
     fn acquire(flag: &'a AtomicBool, role: &str) -> Self {
-        assert!(
-            flag.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok(),
-            "concurrent {role} access on single-{role} ring buffer is forbidden"
-        );
+        if flag.swap(true, Ordering::Acquire) {
+            panic_concurrent_access(role);
+        }
         Self(flag)
     }
 }
@@ -394,8 +399,8 @@ struct RingBufferCore<B: AtomicBuffer, const ZERO_ON_READ: bool> {
     head_position_index: usize,
     correlation_id_counter_index: usize,
     consumer_heartbeat_index: usize,
-    consumer_active: AtomicBool,
     buffer: B,
+    consumer_active: CachePadded<AtomicBool>,
 }
 
 impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> {
@@ -422,8 +427,8 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
             correlation_id_counter_index: capacity
                 + RingBufferDescriptor::CORRELATION_COUNTER_OFFSET,
             consumer_heartbeat_index: capacity + RingBufferDescriptor::CONSUMER_HEARTBEAT_OFFSET,
-            consumer_active: AtomicBool::new(false),
             buffer,
+            consumer_active: CachePadded::new(AtomicBool::new(false)),
         })
     }
 
@@ -471,7 +476,7 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
             );
             fence(Ordering::Release);
             if length > 0 {
-                put_bytes_atomic_i32_padded(
+                put_bytes_atomic_i64_padded(
                     ptr.add(RecordDescriptor::encoded_msg_offset(rec_idx)),
                     src,
                 );
@@ -578,7 +583,7 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
         ptr: *const u8,
         record_index: usize,
         rec_len: usize,
-        stack_buf: &mut [u8; 512],
+        stack_buf: &mut MaybeUninit<[u8; 512]>,
         heap_buf: &mut Vec<u8>,
         call: F,
     ) where
@@ -590,21 +595,31 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
             return;
         }
         let msg_offset = RecordDescriptor::encoded_msg_offset(record_index);
-        if msg_len <= stack_buf.len() {
-            let dst = &mut stack_buf[..msg_len];
-            // SAFETY: `msg_offset` is 8-byte aligned and record bounds were checked (`RB-1`).
-            unsafe { get_bytes_atomic_i32(ptr.add(msg_offset), dst) };
-            call(UnsafeBufferRef::new(dst), msg_len);
+        if msg_len <= 512 {
+            let dst_ptr = stack_buf.as_mut_ptr() as *mut u8;
+            // SAFETY: `msg_offset` is 8-byte aligned, record bounds were checked (`RB-1`), and
+            // `get_bytes_atomic_i64_raw` initializes `dst_ptr[..msg_len]`.
+            unsafe {
+                get_bytes_atomic_i64_raw(ptr.add(msg_offset), dst_ptr, msg_len);
+                let view = core::slice::from_raw_parts(dst_ptr, msg_len);
+                call(UnsafeBufferRef::new(view), msg_len);
+            }
         } else {
-            heap_buf.resize(msg_len, 0);
-            // SAFETY: `msg_offset` is 8-byte aligned and record bounds were checked (`RB-1`).
-            unsafe { get_bytes_atomic_i32(ptr.add(msg_offset), heap_buf) };
+            heap_buf.clear();
+            heap_buf.reserve(msg_len);
+            let dst_ptr = heap_buf.as_mut_ptr();
+            // SAFETY: `msg_offset` is 8-byte aligned, `heap_buf` has capacity `>= msg_len`, and
+            // `get_bytes_atomic_i64_raw` initializes `dst_ptr[..msg_len]` before `set_len`.
+            unsafe {
+                get_bytes_atomic_i64_raw(ptr.add(msg_offset), dst_ptr, msg_len);
+                heap_buf.set_len(msg_len);
+            }
             call(UnsafeBufferRef::new(heap_buf), msg_len);
         }
     }
 
     fn read<H: MessageHandler>(&self, handler: &mut H, message_count_limit: usize) -> usize {
-        let _consumer = ActiveGuard::acquire(&self.consumer_active, "consumer");
+        let _consumer = ActiveGuard::acquire(&self.consumer_active.0, "consumer");
         let ptr = self.buffer.raw_ptr();
         let head = unsafe { load_i64(ptr, self.head_position_index, Ordering::Relaxed) };
         let head_index = (head as usize) & (self.capacity - 1);
@@ -621,7 +636,7 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
             bytes_read: 0,
         };
         let mut messages_read = 0usize;
-        let mut stack_buf = [0u8; 512];
+        let mut stack_buf = MaybeUninit::<[u8; 512]>::uninit();
         let mut heap_buf = Vec::new();
 
         while guard.bytes_read < max_block_length && messages_read < message_count_limit {
@@ -675,7 +690,7 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
         handler: &mut H,
         message_count_limit: usize,
     ) -> usize {
-        let _consumer = ActiveGuard::acquire(&self.consumer_active, "consumer");
+        let _consumer = ActiveGuard::acquire(&self.consumer_active.0, "consumer");
         let ptr = self.buffer.raw_ptr();
         let head = unsafe { load_i64(ptr, self.head_position_index, Ordering::Relaxed) };
         let head_index = (head as usize) & (self.capacity - 1);
@@ -692,7 +707,7 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
             bytes_read: 0,
         };
         let mut messages_read = 0usize;
-        let mut stack_buf = [0u8; 512];
+        let mut stack_buf = MaybeUninit::<[u8; 512]>::uninit();
         let mut heap_buf = Vec::new();
 
         while guard.bytes_read < max_block_length && messages_read < message_count_limit {
@@ -865,7 +880,7 @@ impl<B: AtomicBuffer, const ZERO_ON_READ: bool> RingBufferCore<B, ZERO_ON_READ> 
 /// ```
 pub struct OneToOneRingBuffer<B: AtomicBuffer = UnsafeBuffer> {
     core: RingBufferCore<B, false>,
-    producer_active: AtomicBool,
+    producer_active: CachePadded<AtomicBool>,
 }
 
 impl<B: AtomicBuffer> OneToOneRingBuffer<B> {
@@ -874,7 +889,7 @@ impl<B: AtomicBuffer> OneToOneRingBuffer<B> {
     pub fn new(buffer: B) -> Result<Self, AgronaError> {
         Ok(Self {
             core: RingBufferCore::new(buffer, Self::MIN_CAPACITY)?,
-            producer_active: AtomicBool::new(false),
+            producer_active: CachePadded::new(AtomicBool::new(false)),
         })
     }
 
@@ -1052,7 +1067,7 @@ impl<B: AtomicBuffer> RingBuffer for OneToOneRingBuffer<B> {
     }
 
     fn write(&self, msg_type_id: i32, src: &[u8]) -> Result<bool, AgronaError> {
-        let _producer = ActiveGuard::acquire(&self.producer_active, "producer");
+        let _producer = ActiveGuard::acquire(&self.producer_active.0, "producer");
         RecordDescriptor::check_type_id(msg_type_id)?;
         let length = src.len();
         self.core.check_msg_length(length)?;
@@ -1068,7 +1083,7 @@ impl<B: AtomicBuffer> RingBuffer for OneToOneRingBuffer<B> {
     }
 
     fn try_claim(&self, msg_type_id: i32, length: usize) -> Result<isize, AgronaError> {
-        let _producer = ActiveGuard::acquire(&self.producer_active, "producer");
+        let _producer = ActiveGuard::acquire(&self.producer_active.0, "producer");
         RecordDescriptor::check_type_id(msg_type_id)?;
         self.core.check_msg_length(length)?;
 
@@ -1083,12 +1098,12 @@ impl<B: AtomicBuffer> RingBuffer for OneToOneRingBuffer<B> {
     }
 
     fn commit(&self, index: usize) -> Result<(), AgronaError> {
-        let _producer = ActiveGuard::acquire(&self.producer_active, "producer");
+        let _producer = ActiveGuard::acquire(&self.producer_active.0, "producer");
         self.core.finalize_record(index, false)
     }
 
     fn abort(&self, index: usize) -> Result<(), AgronaError> {
-        let _producer = ActiveGuard::acquire(&self.producer_active, "producer");
+        let _producer = ActiveGuard::acquire(&self.producer_active.0, "producer");
         self.core.finalize_record(index, true)
     }
 

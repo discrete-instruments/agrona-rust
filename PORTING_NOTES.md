@@ -1,4 +1,4 @@
-# Agrona Rust Port (`agrona` v3.0.0)
+# Agrona Rust Port (`agrona` v3.0.1)
 
 Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Java repository intact alongside the Cargo workspace (`Cargo.toml` + `crates/`).
 
