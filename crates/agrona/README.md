@@ -19,14 +19,14 @@ Pin in `Cargo.toml`:
 
 ```toml
 [dependencies]
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v3.0.1" }
+agrona = { git = "https://github.com/discrete-instruments/agrona-rust.git", tag = "v3.0.1" }
 ```
 
 For `no_std + alloc` targets (using buffers, collections, and ring/broadcast/queue primitives without OS std):
 
 ```toml
 [dependencies]
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v3.0.1", default-features = false, features = ["alloc"] }
+agrona = { git = "https://github.com/discrete-instruments/agrona-rust.git", tag = "v3.0.1", default-features = false, features = ["alloc"] }
 ```
 
 ## Quickstart
