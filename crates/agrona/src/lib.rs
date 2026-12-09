@@ -45,7 +45,6 @@ pub mod buffer;
 pub mod checksum;
 #[cfg(feature = "alloc")]
 pub mod collections;
-#[cfg(feature = "alloc")]
 pub mod concurrent;
 #[cfg(feature = "std")]
 pub mod console;
@@ -81,7 +80,7 @@ pub use ascii_encoding::AsciiEncoding;
 pub use bit_util::BitUtil;
 #[cfg(feature = "alloc")]
 pub use buffer::{
-    AlignedBuffer, AsciiSequenceView, AtomicBuffer, ByteOrder, DirectBuffer,
+    AlignedBuffer, AsciiSequenceView, AtomicBuffer, BufferSlice, ByteOrder, DirectBuffer,
     ExpandableArrayBuffer, ExpandableDirectByteBuffer, ExpandableRingBuffer, MutableDirectBuffer,
     PrintBufferUtil, UnsafeBuffer, UnsafeBufferMut, UnsafeBufferRef,
 };
@@ -104,7 +103,7 @@ pub use io::{
     ExpandableDirectBufferOutputStream,
 };
 #[cfg(feature = "std")]
-pub use io_util::{IoUtil, MapMode, MappedFile};
+pub use io_util::{IoUtil, MapMode, MappedFile, MemoryAdvice};
 pub use managed_resource::ManagedResource;
 #[cfg(feature = "std")]
 pub use mark_file::MarkFile;

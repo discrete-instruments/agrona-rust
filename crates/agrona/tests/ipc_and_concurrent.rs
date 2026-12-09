@@ -724,3 +724,133 @@ fn test_phase5_queues_agent_runner_and_error_log() {
     dca.on_close().unwrap();
     assert_eq!(ctrl.status(), DynamicAgentStatus::Closed);
 }
+
+#[test]
+fn test_aeron_enablers_cnc_slice_claim_guard_broadcast_and_counters() {
+    use agrona::buffer::BufferSlice;
+    use agrona::concurrent::errors::DistinctErrorLog;
+    use agrona::IoUtil;
+
+    // 1. Partition one shared MappedFile into cnc-style regions using BufferSlice with zero unsafe.
+    let dir = std::env::temp_dir().join(format!("agrona_cnc_slice_{}", std::process::id()));
+    let _ = IoUtil::delete(&dir, true);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cnc_path = dir.join("cnc.dat");
+
+    let ring_len = 1024 + RingBufferDescriptor::TRAILER_LENGTH;
+    let bcast_len = 1024 + BroadcastBufferDescriptor::TRAILER_LENGTH;
+    let meta_len = 512 * 8;
+    let vals_len = 128 * 8;
+    let err_len = 1024;
+    let total_len = ring_len + bcast_len + meta_len + vals_len + err_len;
+
+    let mapped = Arc::new(IoUtil::map_new_file(&cnc_path, total_len, true).unwrap());
+    let ring_buf = BufferSlice::new(Arc::clone(&mapped), 0, ring_len).unwrap();
+    let bcast_buf = BufferSlice::new(Arc::clone(&mapped), ring_len, bcast_len).unwrap();
+    let meta_buf = BufferSlice::new(Arc::clone(&mapped), ring_len + bcast_len, meta_len).unwrap();
+    let vals_buf =
+        BufferSlice::new(Arc::clone(&mapped), ring_len + bcast_len + meta_len, vals_len).unwrap();
+    let err_buf = BufferSlice::new(
+        Arc::clone(&mapped),
+        ring_len + bcast_len + meta_len + vals_len,
+        err_len,
+    )
+    .unwrap();
+
+    // 2. RAII RingBufferClaim commit(), abort(), and Drop auto-abort across SPSC and MPSC rings
+    let spsc = OneToOneRingBuffer::new(ring_buf.clone()).unwrap();
+    {
+        let claim = spsc.try_claim_guard(1, 16).unwrap().unwrap();
+        claim.set_memory(0, 16, 0xEE).unwrap();
+        // Dropped without commit -> auto-aborts cleanly!
+    }
+    assert_eq!(spsc.read_fn(|_, _, _, _| panic!("unexpected committed msg"), 8), 0);
+
+    let claim = spsc.try_claim_guard(10, 8).unwrap().unwrap();
+    assert_eq!(claim.len(), 8);
+    assert!(!claim.is_empty());
+    claim.put_bytes(0, b"cmd-ok!!").unwrap();
+    claim.commit().unwrap();
+
+    let mut seen_ring = Vec::new();
+    spsc.read_fn(
+        |ty, buf, off, len| seen_ring.push((ty, buf.as_slice()[off..off + len].to_vec())),
+        4,
+    );
+    assert_eq!(seen_ring, vec![(10, b"cmd-ok!!".to_vec())]);
+
+    let mpsc = ManyToOneRingBuffer::new(AlignedBuffer::new(ring_len)).unwrap();
+    let mpsc_abort = mpsc.try_claim_guard(2, 4).unwrap().unwrap();
+    mpsc_abort.abort().unwrap();
+    let mpsc_commit = mpsc.try_claim_guard(3, 4).unwrap().unwrap();
+    mpsc_commit.put_bytes(0, b"mpsc").unwrap();
+    mpsc_commit.commit().unwrap();
+    let mut mpsc_seen = 0usize;
+    mpsc.read_fn(|ty, _, _, len| if ty == 3 { mpsc_seen += len }, 4);
+    assert_eq!(mpsc_seen, 4);
+
+    // 3. Zero-copy BroadcastTransmitter::transmit_with
+    let mut tx = BroadcastTransmitter::new(bcast_buf.clone()).unwrap();
+    let mut copy_rx = CopyBroadcastReceiver::new(BroadcastReceiver::new(bcast_buf).unwrap());
+    tx.transmit_with(12, 9, |b, off| b.put_bytes_relaxed(off, b"zero-copy"))
+        .unwrap();
+    let mut got_bc = Vec::new();
+    assert_eq!(
+        copy_rx
+            .receive_fn(|ty, b, off, len| got_bc.push((ty, b.as_slice()[off..off + len].to_vec())))
+            .unwrap(),
+        1
+    );
+    assert_eq!(got_bc, vec![(12, b"zero-copy".to_vec())]);
+
+    // 4. CountersReader type/key filters, new_position*, and ConcurrentCountersManager helpers
+    let mut mgr = CountersManager::new(meta_buf, vals_buf).unwrap();
+    let p0 = mgr
+        .new_position_with_key("pub-lmt", 101, |k| {
+            k[0..4].copy_from_slice(&42i32.to_le_bytes());
+        })
+        .unwrap();
+    p0.set_release(1024);
+    let _p1 = mgr.new_position("sub-pos").unwrap();
+    let p2 = mgr.new_position_with_type(101, "snd-pos").unwrap();
+    p2.set_release(512);
+
+    let mut matched = Vec::new();
+    mgr.reader()
+        .for_each_with_type_id(101, |id, _key, lbl| matched.push((id, lbl.to_string())));
+    assert_eq!(
+        matched,
+        vec![(p0.id(), "pub-lmt".to_string()), (p2.id(), "snd-pos".to_string())]
+    );
+    assert_eq!(
+        mgr.reader()
+            .find_by_type_id_and_key(101, |k| k.get_i32(0) == 42),
+        p0.id()
+    );
+
+    let cc = ConcurrentCountersManager::new(mgr).unwrap();
+    let c3 = cc.new_counter("concurrent-ctr").unwrap();
+    c3.increment();
+    assert_eq!(cc.reader().get_counter_value(c3.id()).unwrap(), 1);
+    let c4 = cc
+        .new_position_with_key("cc-pos", 202, |k| k[0] = 0xAA)
+        .unwrap();
+    c4.set_release(77);
+    assert_eq!(cc.reader().get_counter_value(c4.id()).unwrap(), 77);
+
+    let err_log = DistinctErrorLog::new(err_buf).unwrap();
+    assert!(err_log.record_message("cnc-err"));
+
+    drop(err_log);
+    drop(tx);
+    drop(copy_rx);
+    drop(spsc);
+    drop(c3);
+    drop(c4);
+    drop(p0);
+    drop(_p1);
+    drop(p2);
+    drop(cc);
+    drop(mapped);
+    let _ = IoUtil::delete(&dir, true);
+}

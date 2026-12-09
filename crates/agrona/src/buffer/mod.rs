@@ -4,6 +4,7 @@ pub mod expandable_array;
 pub mod expandable_direct;
 pub mod expandable_ring;
 pub mod print;
+pub mod slice;
 pub mod unsafe_buffer;
 
 pub use aligned::AlignedBuffer;
@@ -12,6 +13,7 @@ pub use expandable_array::ExpandableArrayBuffer;
 pub use expandable_direct::ExpandableDirectByteBuffer;
 pub use expandable_ring::ExpandableRingBuffer;
 pub use print::PrintBufferUtil;
+pub use slice::BufferSlice;
 pub use unsafe_buffer::{UnsafeBuffer, UnsafeBufferMut, UnsafeBufferRef};
 
 use alloc::boxed::Box;
@@ -1299,6 +1301,124 @@ pub trait AtomicBuffer: DirectBuffer + Send + Sync {
             unsafe { (&*(dst_ptr.add(i) as *const AtomicU8)).store(b, AtomicOrd::Relaxed) };
             i += 1;
         }
+    }
+
+    /// Fills `length` bytes starting at `index` with `value` using relaxed atomic stores
+    /// (`AtomicU64` aligned splat + `AtomicU8` edges) so concurrent readers never observe data-race UB.
+    #[inline]
+    fn set_memory_relaxed(&self, index: usize, length: usize, value: u8) {
+        self.assert_writable();
+        self.atomic_bounds_check(index, length);
+        if length == 0 {
+            return;
+        }
+        let dst_ptr = unsafe { self.raw_ptr().add(index) };
+        let mut i = 0usize;
+        while i < length && ((unsafe { dst_ptr.add(i) } as usize) & 7) != 0 {
+            unsafe { (&*(dst_ptr.add(i) as *const AtomicU8)).store(value, AtomicOrd::Relaxed) };
+            i += 1;
+        }
+        let splat = u64::from_ne_bytes([value; 8]);
+        while i + 8 <= length {
+            unsafe { (&*(dst_ptr.add(i) as *const AtomicU64)).store(splat, AtomicOrd::Relaxed) };
+            i += 8;
+        }
+        while i < length {
+            unsafe { (&*(dst_ptr.add(i) as *const AtomicU8)).store(value, AtomicOrd::Relaxed) };
+            i += 1;
+        }
+    }
+
+    /// Copies `length` bytes from `src[src_index..]` to `self[dst_index..]` using relaxed atomic
+    /// accesses, handling overlapping same-buffer regions safely without intermediate copies or `&mut [u8]`.
+    #[inline]
+    fn put_buffer_relaxed(
+        &self,
+        dst_index: usize,
+        src: &dyn AtomicBuffer,
+        src_index: usize,
+        length: usize,
+    ) {
+        self.assert_writable();
+        self.atomic_bounds_check(dst_index, length);
+        src.atomic_bounds_check(src_index, length);
+        if length == 0 {
+            return;
+        }
+        let dst_ptr = unsafe { self.raw_ptr().add(dst_index) };
+        let src_ptr = unsafe { src.raw_ptr().add(src_index) };
+        if dst_ptr == src_ptr {
+            return;
+        }
+        let dst_addr = dst_ptr as usize;
+        let src_addr = src_ptr as usize;
+        if dst_addr > src_addr && dst_addr < src_addr + length {
+            let mut i = length;
+            while i > 0 {
+                i -= 1;
+                let b = unsafe { (&*(src_ptr.add(i) as *const AtomicU8)).load(AtomicOrd::Relaxed) };
+                unsafe { (&*(dst_ptr.add(i) as *const AtomicU8)).store(b, AtomicOrd::Relaxed) };
+            }
+            return;
+        }
+        let mut i = 0usize;
+        if (dst_addr & 7) == (src_addr & 7) {
+            while i < length && ((unsafe { dst_ptr.add(i) } as usize) & 7) != 0 {
+                let b = unsafe { (&*(src_ptr.add(i) as *const AtomicU8)).load(AtomicOrd::Relaxed) };
+                unsafe { (&*(dst_ptr.add(i) as *const AtomicU8)).store(b, AtomicOrd::Relaxed) };
+                i += 1;
+            }
+            while i + 8 <= length {
+                let v = unsafe { (&*(src_ptr.add(i) as *const AtomicU64)).load(AtomicOrd::Relaxed) };
+                unsafe { (&*(dst_ptr.add(i) as *const AtomicU64)).store(v, AtomicOrd::Relaxed) };
+                i += 8;
+            }
+        }
+        while i < length {
+            let b = unsafe { (&*(src_ptr.add(i) as *const AtomicU8)).load(AtomicOrd::Relaxed) };
+            unsafe { (&*(dst_ptr.add(i) as *const AtomicU8)).store(b, AtomicOrd::Relaxed) };
+            i += 1;
+        }
+    }
+
+    #[inline]
+    fn get_i32_opaque_le(&self, index: usize) -> i32 {
+        i32::from_le(self.get_i32_opaque(index))
+    }
+
+    #[inline]
+    fn put_i32_opaque_le(&self, index: usize, value: i32) {
+        self.put_i32_opaque(index, value.to_le());
+    }
+
+    #[inline]
+    fn get_i32_acquire_le(&self, index: usize) -> i32 {
+        i32::from_le(self.get_i32_acquire(index))
+    }
+
+    #[inline]
+    fn put_i32_release_le(&self, index: usize, value: i32) {
+        self.put_i32_release(index, value.to_le());
+    }
+
+    #[inline]
+    fn get_i64_opaque_le(&self, index: usize) -> i64 {
+        i64::from_le(self.get_i64_opaque(index))
+    }
+
+    #[inline]
+    fn put_i64_opaque_le(&self, index: usize, value: i64) {
+        self.put_i64_opaque(index, value.to_le());
+    }
+
+    #[inline]
+    fn get_i64_acquire_le(&self, index: usize) -> i64 {
+        i64::from_le(self.get_i64_acquire(index))
+    }
+
+    #[inline]
+    fn put_i64_release_le(&self, index: usize, value: i64) {
+        self.put_i64_release(index, value.to_le());
     }
 
     // -------------------------------------------------------------------------

@@ -157,6 +157,41 @@ impl<B: AtomicBuffer> BroadcastTransmitter<B> {
         self.transmit(msg_type_id, bytes)
     }
 
+    /// Transmits a message of `length` bytes constructed directly in the broadcast slot via
+    /// `writer(&buffer, payload_offset)`, avoiding any intermediate copy.
+    ///
+    /// # Example
+    /// ```
+    /// use std::sync::Arc;
+    /// use agrona::buffer::{AlignedBuffer, AtomicBuffer, DirectBuffer};
+    /// use agrona::concurrent::broadcast::{
+    ///     BroadcastBufferDescriptor, BroadcastReceiver, BroadcastTransmitter, CopyBroadcastReceiver,
+    /// };
+    ///
+    /// let buf = Arc::new(AlignedBuffer::new(1024 + BroadcastBufferDescriptor::TRAILER_LENGTH));
+    /// let mut tx = BroadcastTransmitter::new(Arc::clone(&buf)).unwrap();
+    /// let mut rx = CopyBroadcastReceiver::new(BroadcastReceiver::new(buf).unwrap());
+    ///
+    /// tx.transmit_with(4, 5, |b, off| b.put_bytes_relaxed(off, b"hello")).unwrap();
+    /// assert_eq!(rx.receive_fn(|ty, b, o, l| {
+    ///     assert_eq!(ty, 4);
+    ///     assert_eq!(&b.as_slice()[o..o + l], b"hello");
+    /// }).unwrap(), 1);
+    /// ```
+    pub fn transmit_with<F>(
+        &mut self,
+        msg_type_id: i32,
+        length: usize,
+        writer: F,
+    ) -> Result<(), AgronaError>
+    where
+        F: FnOnce(&B, usize),
+    {
+        self.transmit_impl(msg_type_id, length, |buf, dst_offset| {
+            writer(buf, dst_offset);
+        })
+    }
+
     #[inline]
     fn transmit_impl<F>(
         &mut self,

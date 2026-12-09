@@ -2,14 +2,16 @@
 pub mod affinity;
 #[cfg(feature = "std")]
 pub mod agent;
+#[cfg(feature = "alloc")]
 pub mod broadcast;
-#[cfg(feature = "std")]
 pub mod clocks;
 #[cfg(feature = "std")]
 pub mod errors;
 #[cfg(feature = "std")]
 pub mod idle_strategy;
+#[cfg(feature = "alloc")]
 pub mod queues;
+#[cfg(feature = "alloc")]
 pub mod ringbuffer;
 #[cfg(feature = "std")]
 pub mod shutdown_barrier;
@@ -28,6 +30,7 @@ use std::error::Error;
 #[cfg(feature = "std")]
 use std::sync::Arc;
 
+#[cfg(feature = "alloc")]
 use crate::buffer::UnsafeBuffer;
 #[cfg(feature = "std")]
 use crate::concurrent::status::AtomicCounter;
@@ -41,10 +44,13 @@ pub use agent::{
     Agent, AgentError, AgentId, AgentInvoker, AgentRunner, CompositeAgent, DynamicAgentStatus,
     DynamicCompositeAgent, DynamicCompositeAgentController,
 };
-#[cfg(feature = "std")]
 pub use clocks::{
     CachedEpochClock, CachedNanoClock, EpochClock, EpochMicroClock, EpochNanoClock, FnClock,
-    HighResolutionClock, HighResolutionTimer, NanoClock, OffsetEpochNanoClock, SystemEpochClock,
+    NanoClock,
+};
+#[cfg(feature = "std")]
+pub use clocks::{
+    HighResolutionClock, HighResolutionTimer, OffsetEpochNanoClock, SystemEpochClock,
     SystemEpochMicroClock, SystemEpochNanoClock, SystemNanoClock,
 };
 #[cfg(feature = "std")]
@@ -53,6 +59,7 @@ pub use idle_strategy::{
     IdleStrategy, NoOpIdleStrategy, SleepingIdleStrategy, SleepingMillisIdleStrategy,
     YieldingIdleStrategy,
 };
+#[cfg(feature = "alloc")]
 pub use queues::{
     LinkedMpscConsumer, LinkedMpscProducer, ManyToManyConcurrentArrayQueue,
     ManyToOneConcurrentArrayQueue, ManyToOneConcurrentLinkedQueue, MpscConsumer, MpscProducer,
@@ -99,6 +106,7 @@ impl<T> DerefMut for CachePadded<T> {
 }
 
 /// Callback for consuming messages from a ring buffer or broadcast receiver.
+#[cfg(feature = "alloc")]
 pub trait MessageHandler {
     fn on_message(
         &mut self,
@@ -109,6 +117,7 @@ pub trait MessageHandler {
     );
 }
 
+#[cfg(feature = "alloc")]
 impl<F> MessageHandler for F
 where
     F: FnMut(i32, &UnsafeBuffer, usize, usize),
@@ -126,6 +135,7 @@ where
 }
 
 /// Action returned by [`ControlledMessageHandler::on_message`].
+#[cfg(feature = "alloc")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
     Abort,
@@ -135,6 +145,7 @@ pub enum Action {
 }
 
 /// Callback for controlled message reading with explicit commit/abort flow control.
+#[cfg(feature = "alloc")]
 pub trait ControlledMessageHandler {
     fn on_message(
         &mut self,
@@ -145,6 +156,7 @@ pub trait ControlledMessageHandler {
     ) -> Action;
 }
 
+#[cfg(feature = "alloc")]
 impl<F> ControlledMessageHandler for F
 where
     F: FnMut(i32, &UnsafeBuffer, usize, usize) -> Action,

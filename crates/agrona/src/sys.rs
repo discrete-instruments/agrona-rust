@@ -157,6 +157,27 @@ pub mod unix {
     pub use consts::*;
     pub const MAP_FAILED: *mut c_void = usize::MAX as *mut c_void;
 
+    pub const MADV_NORMAL: i32 = 0;
+    pub const MADV_RANDOM: i32 = 1;
+    pub const MADV_SEQUENTIAL: i32 = 2;
+    pub const MADV_WILLNEED: i32 = 3;
+    pub const MADV_DONTNEED: i32 = 4;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+    ))]
+    pub const MADV_HUGEPAGE: i32 = 14;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+    ))]
+    pub const MADV_NOHUGEPAGE: i32 = 15;
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+    ))]
+    pub const MADV_DONTDUMP: i32 = 16;
+
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct Timespec {
@@ -194,6 +215,9 @@ pub mod unix {
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
         pub fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
+        pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+        pub fn mlock(addr: *const c_void, len: usize) -> c_int;
+        pub fn munlock(addr: *const c_void, len: usize) -> c_int;
         pub fn sysconf(name: c_int) -> c_long;
         pub fn pipe(fds: *mut c_int) -> c_int;
         pub fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
@@ -336,5 +360,7 @@ pub mod windows {
             handler_routine: Option<HandlerRoutine>,
             add: Bool,
         ) -> Bool;
+        pub fn VirtualLock(lp_address: *const c_void, dw_size: SizeT) -> Bool;
+        pub fn VirtualUnlock(lp_address: *const c_void, dw_size: SizeT) -> Bool;
     }
 }

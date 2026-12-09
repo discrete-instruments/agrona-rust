@@ -1,11 +1,21 @@
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+#[cfg(feature = "alloc")]
+use alloc::sync::Arc;
+#[cfg(feature = "std")]
+use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicI64, Ordering};
+#[cfg(feature = "std")]
+use core::sync::atomic::AtomicU64;
+#[cfg(feature = "std")]
 use core::time::Duration;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(feature = "std")]
+use std::sync::{Mutex, OnceLock};
+#[cfg(feature = "std")]
 use std::thread::{self, JoinHandle};
-#[cfg(not(unix))]
+#[cfg(all(feature = "std", not(unix)))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::concurrent::CachePadded;
+#[cfg(feature = "std")]
 use crate::hints::ThreadHints;
 
 /// Clock yielding milliseconds since Unix epoch (1970-01-01T00:00:00Z).
@@ -35,6 +45,7 @@ impl<T: EpochClock + ?Sized> EpochClock for &T {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<T: EpochClock + ?Sized> EpochClock for Arc<T> {
     #[inline]
     fn time(&self) -> i64 {
@@ -49,6 +60,7 @@ impl<T: EpochMicroClock + ?Sized> EpochMicroClock for &T {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<T: EpochMicroClock + ?Sized> EpochMicroClock for Arc<T> {
     #[inline]
     fn micro_time(&self) -> i64 {
@@ -63,6 +75,7 @@ impl<T: EpochNanoClock + ?Sized> EpochNanoClock for &T {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<T: EpochNanoClock + ?Sized> EpochNanoClock for Arc<T> {
     #[inline]
     fn nano_time(&self) -> i64 {
@@ -77,6 +90,7 @@ impl<T: NanoClock + ?Sized> NanoClock for &T {
     }
 }
 
+#[cfg(feature = "alloc")]
 impl<T: NanoClock + ?Sized> NanoClock for Arc<T> {
     #[inline]
     fn nano_time(&self) -> i64 {
@@ -117,8 +131,10 @@ impl<F: Fn() -> i64 + Send + Sync> EpochNanoClock for FnClock<F> {
 }
 
 /// High-resolution wall-clock helpers matching `org.agrona.concurrent.HighResolutionClock`.
+#[cfg(feature = "std")]
 pub struct HighResolutionClock;
 
+#[cfg(feature = "std")]
 impl HighResolutionClock {
     #[cfg(unix)]
     #[inline]
@@ -195,13 +211,16 @@ impl HighResolutionClock {
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemEpochClock;
 
+#[cfg(feature = "std")]
 impl SystemEpochClock {
     pub const INSTANCE: Self = Self;
 }
 
+#[cfg(feature = "std")]
 impl EpochClock for SystemEpochClock {
     #[inline]
     fn time(&self) -> i64 {
@@ -209,13 +228,16 @@ impl EpochClock for SystemEpochClock {
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemEpochMicroClock;
 
+#[cfg(feature = "std")]
 impl SystemEpochMicroClock {
     pub const INSTANCE: Self = Self;
 }
 
+#[cfg(feature = "std")]
 impl EpochMicroClock for SystemEpochMicroClock {
     #[inline]
     fn micro_time(&self) -> i64 {
@@ -223,13 +245,16 @@ impl EpochMicroClock for SystemEpochMicroClock {
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemEpochNanoClock;
 
+#[cfg(feature = "std")]
 impl SystemEpochNanoClock {
     pub const INSTANCE: Self = Self;
 }
 
+#[cfg(feature = "std")]
 impl EpochNanoClock for SystemEpochNanoClock {
     #[inline]
     fn nano_time(&self) -> i64 {
@@ -237,9 +262,10 @@ impl EpochNanoClock for SystemEpochNanoClock {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(all(feature = "std", not(unix)))]
 static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
 
+#[cfg(feature = "std")]
 #[inline]
 fn monotonic_nanos() -> i64 {
     #[cfg(unix)]
@@ -263,13 +289,16 @@ fn monotonic_nanos() -> i64 {
     }
 }
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemNanoClock;
 
+#[cfg(feature = "std")]
 impl SystemNanoClock {
     pub const INSTANCE: Self = Self;
 }
 
+#[cfg(feature = "std")]
 impl NanoClock for SystemNanoClock {
     #[inline]
     fn nano_time(&self) -> i64 {
@@ -345,6 +374,7 @@ impl NanoClock for CachedNanoClock {
     }
 }
 
+#[cfg(feature = "std")]
 struct SeqlockSnapshot {
     version: AtomicU64,
     initial_epoch_ns: AtomicI64,
@@ -354,6 +384,7 @@ struct SeqlockSnapshot {
 
 /// Epoch nanosecond clock calibrated from monotonic `CLOCK_MONOTONIC` samples using a lock-free
 /// single-cache-line seqlock snapshot (zero heap allocations on resample).
+#[cfg(feature = "std")]
 pub struct OffsetEpochNanoClock {
     max_measurement_retries: usize,
     measurement_threshold_ns: i64,
@@ -362,6 +393,7 @@ pub struct OffsetEpochNanoClock {
     sample_lock: Mutex<()>,
 }
 
+#[cfg(feature = "std")]
 impl OffsetEpochNanoClock {
     pub const DEFAULT_MAX_MEASUREMENT_RETRIES: usize = 100;
     pub const DEFAULT_MEASUREMENT_THRESHOLD_NS: i64 = 250;
@@ -463,12 +495,14 @@ impl OffsetEpochNanoClock {
     }
 }
 
+#[cfg(feature = "std")]
 impl Default for OffsetEpochNanoClock {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(feature = "std")]
 impl EpochNanoClock for OffsetEpochNanoClock {
     #[inline]
     fn nano_time(&self) -> i64 {
@@ -495,18 +529,23 @@ impl EpochNanoClock for OffsetEpochNanoClock {
     }
 }
 
+#[cfg(feature = "std")]
 struct TimerHackState {
     stop_flag: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
 
+#[cfg(feature = "std")]
 static TIMER_HACK_LOCK: OnceLock<Mutex<Option<TimerHackState>>> = OnceLock::new();
+#[cfg(feature = "std")]
 static TIMER_HACK_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// High-resolution timer helper matching `org.agrona.concurrent.HighResolutionTimer`
 /// (including commit #415 thread-safe enable/disable).
+#[cfg(feature = "std")]
 pub struct HighResolutionTimer;
 
+#[cfg(feature = "std")]
 impl HighResolutionTimer {
     #[inline]
     pub fn is_enabled() -> bool {

@@ -186,6 +186,140 @@ pub trait RingBuffer {
 pub const PADDING_MSG_TYPE_ID: i32 = -1;
 pub const INSUFFICIENT_CAPACITY: isize = -2;
 
+/// RAII claim guard for zero-copy writes into a [`RingBuffer`].
+///
+/// Consuming methods [`Self::commit`] and [`Self::abort`] finalize the claimed frame, while
+/// [`Drop`] automatically aborts any uncommitted claim (on early return or panic unwind) so
+/// subscribers never stall waiting for an unblocker timeout.
+///
+/// # Example
+/// ```
+/// use agrona::buffer::{AlignedBuffer, DirectBuffer};
+/// use agrona::concurrent::ringbuffer::{OneToOneRingBuffer, RingBuffer, RingBufferDescriptor};
+///
+/// let rb = OneToOneRingBuffer::new(AlignedBuffer::new(
+///     256 + RingBufferDescriptor::TRAILER_LENGTH,
+/// ))
+/// .unwrap();
+///
+/// // Auto-aborts when dropped uncommitted:
+/// {
+///     let claim = rb.try_claim_guard(1, 8).unwrap().unwrap();
+///     claim.put_bytes(0, b"dropped!").unwrap();
+/// }
+/// assert_eq!(rb.read_fn(|_, _, _, _| {}, 8), 0);
+///
+/// // Committed claim is immediately visible:
+/// let claim = rb.try_claim_guard(2, 4).unwrap().unwrap();
+/// claim.put_bytes(0, b"live").unwrap();
+/// claim.commit().unwrap();
+/// assert_eq!(rb.read_fn(|ty, b, off, len| {
+///     assert_eq!(ty, 2);
+///     assert_eq!(&b.as_slice()[off..off + len], b"live");
+/// }, 8), 1);
+/// ```
+pub struct RingBufferClaim<'a, R: RingBuffer + ?Sized> {
+    ring: &'a R,
+    buffer: UnsafeBuffer,
+    offset: usize,
+    length: usize,
+    completed: bool,
+}
+
+impl<'a, R: RingBuffer + ?Sized> RingBufferClaim<'a, R> {
+    #[inline]
+    fn from_claim(ring: &'a R, buffer: UnsafeBuffer, offset: usize, length: usize) -> Self {
+        Self {
+            ring,
+            buffer,
+            offset,
+            length,
+            completed: false,
+        }
+    }
+
+    #[inline]
+    pub fn buffer(&self) -> &UnsafeBuffer {
+        &self.buffer
+    }
+
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
+    /// Writes `src` into the claimed frame at relative `rel_offset` using relaxed atomic stores.
+    #[inline]
+    pub fn put_bytes(&self, rel_offset: usize, src: &[u8]) -> Result<(), AgronaError> {
+        if rel_offset
+            .checked_add(src.len())
+            .map_or(true, |end| end > self.length)
+        {
+            return Err(AgronaError::OutOfBounds(format!(
+                "RingBufferClaim::put_bytes rel_offset={rel_offset}, len={} out of bounds for claim len={}",
+                src.len(),
+                self.length
+            )));
+        }
+        self.buffer.put_bytes_relaxed(self.offset + rel_offset, src);
+        Ok(())
+    }
+
+    /// Fills `length` bytes starting at `rel_offset` inside the claimed frame with `value`.
+    #[inline]
+    pub fn set_memory(
+        &self,
+        rel_offset: usize,
+        length: usize,
+        value: u8,
+    ) -> Result<(), AgronaError> {
+        if rel_offset
+            .checked_add(length)
+            .map_or(true, |end| end > self.length)
+        {
+            return Err(AgronaError::OutOfBounds(format!(
+                "RingBufferClaim::set_memory rel_offset={rel_offset}, len={length} out of bounds for claim len={}",
+                self.length
+            )));
+        }
+        self.buffer
+            .set_memory_relaxed(self.offset + rel_offset, length, value);
+        Ok(())
+    }
+
+    /// Commits the claimed frame, making it visible to readers.
+    #[inline]
+    pub fn commit(mut self) -> Result<(), AgronaError> {
+        self.completed = true;
+        self.ring.commit(self.offset)
+    }
+
+    /// Aborts the claimed frame, converting it into a padding record.
+    #[inline]
+    pub fn abort(mut self) -> Result<(), AgronaError> {
+        self.completed = true;
+        self.ring.abort(self.offset)
+    }
+}
+
+impl<R: RingBuffer + ?Sized> Drop for RingBufferClaim<'_, R> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let _ = self.ring.abort(self.offset);
+        }
+    }
+}
+
 /// Single-producer single-consumer off-heap ring buffer, byte-for-byte wire-compatible with
 /// `org.agrona.concurrent.ringbuffer.OneToOneRingBuffer`.
 ///
@@ -250,6 +384,27 @@ impl<B: AtomicBuffer> OneToOneRingBuffer<B> {
     #[inline]
     pub fn raw_buffer(&self) -> UnsafeBuffer {
         self.view()
+    }
+
+    /// Claims space for a zero-copy message and wraps it in an RAII [`RingBufferClaim`] that
+    /// auto-aborts on [`Drop`] if not explicitly committed or aborted.
+    #[inline]
+    pub fn try_claim_guard(
+        &self,
+        msg_type_id: i32,
+        length: usize,
+    ) -> Result<Option<RingBufferClaim<'_, Self>>, AgronaError> {
+        let idx = self.try_claim(msg_type_id, length)?;
+        if idx < 0 {
+            Ok(None)
+        } else {
+            Ok(Some(RingBufferClaim::from_claim(
+                self,
+                self.view(),
+                idx as usize,
+                length,
+            )))
+        }
     }
 
     #[inline]
@@ -768,6 +923,27 @@ impl<B: AtomicBuffer> ManyToOneRingBuffer<B> {
     #[inline]
     pub fn raw_buffer(&self) -> UnsafeBuffer {
         self.view()
+    }
+
+    /// Claims space for a zero-copy message and wraps it in an RAII [`RingBufferClaim`] that
+    /// auto-aborts on [`Drop`] if not explicitly committed or aborted.
+    #[inline]
+    pub fn try_claim_guard(
+        &self,
+        msg_type_id: i32,
+        length: usize,
+    ) -> Result<Option<RingBufferClaim<'_, Self>>, AgronaError> {
+        let idx = self.try_claim(msg_type_id, length)?;
+        if idx < 0 {
+            Ok(None)
+        } else {
+            Ok(Some(RingBufferClaim::from_claim(
+                self,
+                self.view(),
+                idx as usize,
+                length,
+            )))
+        }
     }
 
     #[inline]

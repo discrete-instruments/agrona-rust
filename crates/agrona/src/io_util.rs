@@ -1,5 +1,6 @@
 use core::ops::Deref;
 use core::ptr::NonNull;
+use core::sync::atomic::{AtomicU8, Ordering};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,13 +13,15 @@ pub const BLOCK_SIZE: usize = 4 * 1024;
 const ATOMIC_ALIGNMENT: usize = 8;
 static ZERO_BLOCK: [u8; BLOCK_SIZE] = [0u8; BLOCK_SIZE];
 static PAGE_SIZE: OnceLock<usize> = OnceLock::new();
+#[cfg(windows)]
+static ALLOC_GRANULARITY: OnceLock<usize> = OnceLock::new();
 
 #[cfg(unix)]
 #[inline]
 fn os_page_size() -> usize {
     *PAGE_SIZE.get_or_init(|| {
         let ps = unsafe { crate::sys::unix::sysconf(crate::sys::unix::_SC_PAGESIZE) };
-        if ps <= 0 {
+        if ps <= 0 || !(ps as usize).is_power_of_two() {
             BLOCK_SIZE
         } else {
             ps as usize
@@ -28,8 +31,29 @@ fn os_page_size() -> usize {
 
 #[cfg(windows)]
 #[inline]
-fn os_allocation_granularity() -> usize {
+fn os_page_size() -> usize {
     *PAGE_SIZE.get_or_init(|| unsafe {
+        let mut info: crate::sys::windows::SystemInfo = core::mem::zeroed();
+        crate::sys::windows::GetSystemInfo(&mut info);
+        let ps = info.page_size as usize;
+        if ps == 0 || !ps.is_power_of_two() {
+            BLOCK_SIZE
+        } else {
+            ps
+        }
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+#[inline]
+fn os_page_size() -> usize {
+    BLOCK_SIZE
+}
+
+#[cfg(windows)]
+#[inline]
+fn os_allocation_granularity() -> usize {
+    *ALLOC_GRANULARITY.get_or_init(|| unsafe {
         let mut info: crate::sys::windows::SystemInfo = core::mem::zeroed();
         crate::sys::windows::GetSystemInfo(&mut info);
         let gran = info.allocation_granularity as usize;
@@ -39,6 +63,19 @@ fn os_allocation_granularity() -> usize {
             gran
         }
     })
+}
+
+/// Virtual-memory access pattern hints for [`MappedFile::advise`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemoryAdvice {
+    Normal,
+    Random,
+    Sequential,
+    WillNeed,
+    DontNeed,
+    HugePage,
+    NoHugePage,
+    DontDump,
 }
 
 /// Mapping access mode for [`IoUtil`] memory-mapped files.
@@ -125,6 +162,179 @@ impl MappedFile {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "msync is only supported on Unix and Windows",
+            ))
+        }
+    }
+
+    /// Faults every OS page in the mapped region into memory via relaxed reads, eliminating
+    /// minor page faults on latency-critical threads.
+    pub fn pre_touch(&self) {
+        if self.user_len == 0 {
+            return;
+        }
+        let step = os_page_size();
+        let ptr = self.user_ptr.as_ptr();
+        let mut off = 0usize;
+        while off < self.user_len {
+            let b = unsafe { (&*(ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
+            core::hint::black_box(b);
+            off = off.saturating_add(step);
+        }
+        let tail = unsafe { (&*(ptr.add(self.user_len - 1) as *const AtomicU8)).load(Ordering::Relaxed) };
+        core::hint::black_box(tail);
+    }
+
+    /// Faults every OS page as writable via relaxed no-op `fetch_or(0)`, preventing CoW/dirty
+    /// page faults on first write without disturbing existing bytes.
+    pub fn pre_touch_write(&self) {
+        self.assert_writable();
+        if self.user_len == 0 {
+            return;
+        }
+        let step = os_page_size();
+        let ptr = self.user_ptr.as_ptr();
+        let mut off = 0usize;
+        while off < self.user_len {
+            unsafe { (&*(ptr.add(off) as *const AtomicU8)).fetch_or(0, Ordering::Relaxed) };
+            off = off.saturating_add(step);
+        }
+        unsafe {
+            (&*(ptr.add(self.user_len - 1) as *const AtomicU8)).fetch_or(0, Ordering::Relaxed)
+        };
+    }
+
+    /// Supplies virtual-memory access pattern advice (`madvise` on Unix). Returns `Ok(())` when
+    /// an optional platform hint (`HugePage`, `NoHugePage`, `DontDump`) is not available on this OS.
+    pub fn advise(&self, advice: MemoryAdvice) -> io::Result<()> {
+        if self.mapping_len == 0 {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let raw_advice = match advice {
+                MemoryAdvice::Normal => Some(crate::sys::unix::MADV_NORMAL),
+                MemoryAdvice::Random => Some(crate::sys::unix::MADV_RANDOM),
+                MemoryAdvice::Sequential => Some(crate::sys::unix::MADV_SEQUENTIAL),
+                MemoryAdvice::WillNeed => Some(crate::sys::unix::MADV_WILLNEED),
+                MemoryAdvice::DontNeed => Some(crate::sys::unix::MADV_DONTNEED),
+                #[cfg(all(
+                    target_os = "linux",
+                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                ))]
+                MemoryAdvice::HugePage => Some(crate::sys::unix::MADV_HUGEPAGE),
+                #[cfg(all(
+                    target_os = "linux",
+                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                ))]
+                MemoryAdvice::NoHugePage => Some(crate::sys::unix::MADV_NOHUGEPAGE),
+                #[cfg(all(
+                    target_os = "linux",
+                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                ))]
+                MemoryAdvice::DontDump => Some(crate::sys::unix::MADV_DONTDUMP),
+                #[cfg(not(all(
+                    target_os = "linux",
+                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                )))]
+                MemoryAdvice::HugePage | MemoryAdvice::NoHugePage | MemoryAdvice::DontDump => None,
+            };
+            if let Some(code) = raw_advice {
+                let rc = unsafe {
+                    crate::sys::unix::madvise(
+                        self.mapping_ptr.as_ptr() as *mut core::ffi::c_void,
+                        self.mapping_len,
+                        code,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = advice;
+            Ok(())
+        }
+    }
+
+    /// Pins the mapped region in physical RAM (`mlock` on Unix, `VirtualLock` on Windows).
+    pub fn lock_memory(&self) -> io::Result<()> {
+        if self.mapping_len == 0 {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let rc = unsafe {
+                crate::sys::unix::mlock(
+                    self.mapping_ptr.as_ptr() as *const core::ffi::c_void,
+                    self.mapping_len,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            let rc = unsafe {
+                crate::sys::windows::VirtualLock(
+                    self.mapping_ptr.as_ptr() as *const core::ffi::c_void,
+                    self.mapping_len,
+                )
+            };
+            if rc == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mlock is only supported on Unix and Windows",
+            ))
+        }
+    }
+
+    /// Unlocks previously pinned memory (`munlock` on Unix, `VirtualUnlock` on Windows).
+    pub fn unlock_memory(&self) -> io::Result<()> {
+        if self.mapping_len == 0 {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        {
+            let rc = unsafe {
+                crate::sys::unix::munlock(
+                    self.mapping_ptr.as_ptr() as *const core::ffi::c_void,
+                    self.mapping_len,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            let rc = unsafe {
+                crate::sys::windows::VirtualUnlock(
+                    self.mapping_ptr.as_ptr() as *const core::ffi::c_void,
+                    self.mapping_len,
+                )
+            };
+            if rc == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "munlock is only supported on Unix and Windows",
             ))
         }
     }
@@ -359,6 +569,12 @@ pub struct IoUtil;
 
 impl IoUtil {
     pub const BLOCK_SIZE: usize = BLOCK_SIZE;
+
+    /// Returns the cached operating-system virtual memory page size in bytes.
+    #[inline]
+    pub fn page_size() -> usize {
+        os_page_size()
+    }
 
     /// Fills `[position .. position + length]` of `file` with `value` in 4096-byte blocks.
     pub fn fill(file: &mut File, position: u64, mut length: usize, value: u8) -> io::Result<()> {

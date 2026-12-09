@@ -346,6 +346,76 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         }
         Self::NULL_COUNTER_ID
     }
+
+    /// Iterates every allocated counter whose type matches `type_id`, yielding
+    /// `(counter_id, key_view, label)` with `key_view` pointing into `meta_data_buffer`.
+    pub fn for_each_with_type_id<F: FnMut(i32, UnsafeBuffer, &str)>(
+        &self,
+        type_id: i32,
+        mut consumer: F,
+    ) {
+        let mut label_buf = [0u8; MAX_LABEL_LEN];
+        let mut fallback = String::new();
+        let meta_ptr = self.meta_data_buffer.raw_ptr();
+        for counter_id in 0..=self.max_counter_id {
+            let meta_offset = Self::meta_data_offset(counter_id);
+            let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
+            if state == Self::RECORD_ALLOCATED {
+                let rec_type_id = self
+                    .meta_data_buffer
+                    .get_i32_opaque(meta_offset + Self::TYPE_ID_OFFSET);
+                if rec_type_id == type_id {
+                    let label = self.read_label(meta_offset, &mut label_buf, &mut fallback);
+                    // SAFETY: `meta_offset + KEY_OFFSET + MAX_KEY_LENGTH <= meta_data_buffer.capacity()`
+                    // and points directly into `self.meta_data_buffer`.
+                    let key_view = unsafe {
+                        UnsafeBuffer::from_raw_parts(
+                            meta_ptr.add(meta_offset + Self::KEY_OFFSET),
+                            Self::MAX_KEY_LENGTH,
+                        )
+                    };
+                    consumer(counter_id, key_view, label);
+                }
+            } else if state == Self::RECORD_UNUSED {
+                break;
+            }
+        }
+    }
+
+    /// Finds the first allocated counter matching `type_id` for which `key_predicate(&key_view)`
+    /// returns `true`, or returns [`Self::NULL_COUNTER_ID`].
+    pub fn find_by_type_id_and_key<F: FnMut(&UnsafeBuffer) -> bool>(
+        &self,
+        type_id: i32,
+        mut key_predicate: F,
+    ) -> i32 {
+        let meta_ptr = self.meta_data_buffer.raw_ptr();
+        for counter_id in 0..=self.max_counter_id {
+            let meta_offset = Self::meta_data_offset(counter_id);
+            let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
+            if state == Self::RECORD_ALLOCATED {
+                let rec_type_id = self
+                    .meta_data_buffer
+                    .get_i32_opaque(meta_offset + Self::TYPE_ID_OFFSET);
+                if rec_type_id == type_id {
+                    // SAFETY: `meta_offset + KEY_OFFSET + MAX_KEY_LENGTH <= meta_data_buffer.capacity()`
+                    // and points directly into `self.meta_data_buffer`.
+                    let key_view = unsafe {
+                        UnsafeBuffer::from_raw_parts(
+                            meta_ptr.add(meta_offset + Self::KEY_OFFSET),
+                            Self::MAX_KEY_LENGTH,
+                        )
+                    };
+                    if key_predicate(&key_view) {
+                        return counter_id;
+                    }
+                }
+            } else if state == Self::RECORD_UNUSED {
+                break;
+            }
+        }
+        Self::NULL_COUNTER_ID
+    }
 }
 
 /// Allocator and lifecycle manager for off-heap counters matching
@@ -684,6 +754,51 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         AtomicCounter::new(view, id)
     }
 
+    pub fn new_position(&mut self, label: &str) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+        let id = self.allocate(label)?;
+        let view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.reader.values_buffer.raw_ptr(),
+                self.reader.values_buffer.capacity(),
+            )
+        };
+        UnsafeBufferPosition::new(view, id)
+    }
+
+    pub fn new_position_with_type(
+        &mut self,
+        type_id: i32,
+        label: &str,
+    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+        let id = self.allocate_with_type(type_id, label)?;
+        let view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.reader.values_buffer.raw_ptr(),
+                self.reader.values_buffer.capacity(),
+            )
+        };
+        UnsafeBufferPosition::new(view, id)
+    }
+
+    pub fn new_position_with_key<F>(
+        &mut self,
+        label: &str,
+        type_id: i32,
+        key_writer: F,
+    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError>
+    where
+        F: FnMut(&mut [u8; 112]),
+    {
+        let id = self.allocate_with_key(label, type_id, key_writer)?;
+        let view = unsafe {
+            UnsafeBuffer::from_raw_parts(
+                self.reader.values_buffer.raw_ptr(),
+                self.reader.values_buffer.capacity(),
+            )
+        };
+        UnsafeBufferPosition::new(view, id)
+    }
+
     pub fn free(&mut self, counter_id: i32) -> Result<(), AgronaError> {
         self.reader.validate_counter_id(counter_id)?;
         let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
@@ -985,6 +1100,72 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
             .lock()
             .expect("poisoned ConcurrentCountersManager")
             .allocate_raw(type_id, key, label)
+    }
+
+    pub fn new_counter(&self, label: &str) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .new_counter(label)
+    }
+
+    pub fn new_counter_with_type(
+        &self,
+        type_id: i32,
+        label: &str,
+    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .new_counter_with_type(type_id, label)
+    }
+
+    pub fn new_counter_with_key<F>(
+        &self,
+        label: &str,
+        type_id: i32,
+        key_writer: F,
+    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError>
+    where
+        F: FnMut(&mut [u8; 112]),
+    {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .new_counter_with_key(label, type_id, key_writer)
+    }
+
+    pub fn new_position(&self, label: &str) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .new_position(label)
+    }
+
+    pub fn new_position_with_type(
+        &self,
+        type_id: i32,
+        label: &str,
+    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .new_position_with_type(type_id, label)
+    }
+
+    pub fn new_position_with_key<F>(
+        &self,
+        label: &str,
+        type_id: i32,
+        key_writer: F,
+    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError>
+    where
+        F: FnMut(&mut [u8; 112]),
+    {
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .new_position_with_key(label, type_id, key_writer)
     }
 
     pub fn free(&self, counter_id: i32) -> Result<(), AgronaError> {

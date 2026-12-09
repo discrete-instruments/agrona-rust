@@ -748,3 +748,75 @@ fn test_ascii_hex_timer_wheel_and_sequence_view_phase5_regressions() {
     let v3 = AsciiSequenceView::new(&b2, 2, 4);
     assert_eq!(v1.cmp(&v3), Ordering::Less);
 }
+
+#[test]
+fn test_buffer_slice_atomic_bulk_le_and_mapped_vm_helpers() {
+    use agrona::buffer::{AtomicBuffer, BufferSlice};
+    use agrona::{MapMode, MemoryAdvice};
+
+    // 1. BufferSlice bounds, sub-slicing, and read-only enforcement
+    let raw = Arc::new(AlignedBuffer::new(128));
+    assert!(BufferSlice::new(Arc::clone(&raw), 100, 32).is_err());
+    let outer = BufferSlice::new(Arc::clone(&raw), 16, 64).unwrap();
+    assert_eq!(outer.offset(), 16);
+    assert_eq!(outer.len(), 64);
+    assert!(!outer.is_empty());
+    let inner = outer.slice(8, 32).unwrap();
+    assert_eq!(inner.offset(), 24);
+    assert!(outer.slice(50, 20).is_err());
+
+    // 2. set_memory_relaxed, put_buffer_relaxed (forward + overlapping + unaligned), and LE atomics
+    inner.set_memory_relaxed(3, 19, 0x5A);
+    let mut read_back = [0u8; 19];
+    inner.get_bytes_relaxed(3, &mut read_back);
+    assert_eq!(read_back, [0x5A; 19]);
+
+    let src_buf = AlignedBuffer::new(64);
+    src_buf.put_bytes_relaxed(1, b"0123456789ABCDEFG");
+    inner.put_buffer_relaxed(2, &src_buf, 1, 17);
+    let mut dst_bytes = [0u8; 17];
+    inner.get_bytes_relaxed(2, &mut dst_bytes);
+    assert_eq!(&dst_bytes, b"0123456789ABCDEFG");
+
+    // Overlapping same-buffer forward shift (`dst > src`)
+    inner.put_buffer_relaxed(5, &inner, 2, 8);
+    let mut shifted = [0u8; 8];
+    inner.get_bytes_relaxed(5, &mut shifted);
+    assert_eq!(&shifted, b"01234567");
+
+    inner.put_i32_release_le(0, 0x1122_3344);
+    assert_eq!(inner.get_i32_acquire_le(0), 0x1122_3344);
+    inner.put_i32_opaque_le(4, -777);
+    assert_eq!(inner.get_i32_opaque_le(4), -777);
+    inner.put_i64_release_le(8, 0x0102_0304_0506_0708);
+    assert_eq!(inner.get_i64_acquire_le(8), 0x0102_0304_0506_0708);
+    inner.put_i64_opaque_le(16, -987_654_321_012);
+    assert_eq!(inner.get_i64_opaque_le(16), -987_654_321_012);
+
+    // 3. IoUtil::page_size + MappedFile VM helpers
+    let page_size = IoUtil::page_size();
+    assert!(page_size >= 4096 && BitUtil::is_power_of_two_usize(page_size));
+
+    let dir = TempDirGuard::new("vm_helpers");
+    let path = dir.path().join("vm.dat");
+    let mapped = IoUtil::map_new_file(&path, page_size * 2, false).unwrap();
+    mapped.put_u8_plain(0, 0xAB);
+    mapped.put_u8_plain(page_size * 2 - 1, 0xCD);
+    mapped.advise(MemoryAdvice::Sequential).unwrap();
+    mapped.advise(MemoryAdvice::HugePage).unwrap();
+    mapped.pre_touch();
+    mapped.pre_touch_write();
+    assert_eq!(mapped.get_u8(0), 0xAB);
+    assert_eq!(mapped.get_u8(page_size * 2 - 1), 0xCD);
+    if mapped.lock_memory().is_ok() {
+        mapped.unlock_memory().unwrap();
+    }
+    drop(mapped);
+
+    let ro = IoUtil::map_existing_file(&path, MapMode::ReadOnly).unwrap();
+    let ro_slice = BufferSlice::full(ro);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ro_slice.put_u8_plain(0, 1);
+    }))
+    .is_err());
+}

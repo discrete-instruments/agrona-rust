@@ -9,9 +9,9 @@ High-performance primitives, buffers, open-addressing collections, concurrent qu
   - **Unix / Linux / macOS / BSD**: POSIX `mmap`/`munmap`/`msync`, `clock_gettime`, `ShutdownSignalBarrier` non-blocking self-pipe `sigaction` hooks, and Linux `sched_setaffinity`/`sched_getaffinity`.
   - **Windows**: Win32 `CreateFileMappingW`/`MapViewOfFile`/`FlushViewOfFile`/`UnmapViewOfFile`, `SetThreadAffinityMask`/`GetProcessAffinityMask`, and `SetConsoleCtrlHandler` for `ShutdownSignalBarrier`.
 - **`no_std` + `alloc` support**:
-  - `--no-default-features` (pure `core`): `checksum` (`Crc32`, `Crc32c`), `hints`, `managed_resource`, core `semantic_version`.
-  - `--no-default-features --features alloc`: `buffer`, `collections`, `concurrent::{ringbuffer, broadcast, queues}`, `deadline_timer_wheel`, `ascii_encoding`, `bit_util`, `sbe`, `verify`, `strings`, `error`.
-  - `default = ["std"]`: Full OS/threading stack (`io_util`, `mark_file`, `system_util`, `agent`, `clocks`, `errors`, `status`, `affinity`, `shutdown_barrier`).
+  - `--no-default-features` (pure `core`): `checksum` (`Crc32`, `Crc32c`), `concurrent::{clocks, CachePadded, NoOpLock}` (`EpochClock`, `EpochMicroClock`, `EpochNanoClock`, `NanoClock`, `CachedEpochClock`, `CachedNanoClock`, `FnClock`), `hints`, `managed_resource`, core `semantic_version`.
+  - `--no-default-features --features alloc`: `buffer` (including `BufferSlice`), `collections`, `concurrent::{ringbuffer, broadcast, queues}` (including `RingBufferClaim`), `deadline_timer_wheel`, `ascii_encoding`, `bit_util`, `sbe`, `verify`, `strings`, `error`.
+  - `default = ["std"]`: Full OS/threading stack (`io_util` with `MemoryAdvice`/`pre_touch`/`lock_memory`, `mark_file`, `system_util`, `agent`, `OffsetEpochNanoClock`, `HighResolutionTimer`, `errors`, `status`, `affinity`, `shutdown_barrier`).
   - `disable-bounds-checks`: Elides hot-path bounds/alignment checks on `DirectBuffer` / `MutableDirectBuffer` / `AtomicBuffer`.
 
 ## Installation
@@ -20,14 +20,14 @@ Pin in `Cargo.toml`:
 
 ```toml
 [dependencies]
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.10.0" }
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.11.0" }
 ```
 
 For `no_std + alloc` targets (using buffers, collections, and ring/broadcast/queue primitives without OS std):
 
 ```toml
 [dependencies]
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.10.0", default-features = false, features = ["alloc"] }
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.11.0", default-features = false, features = ["alloc"] }
 ```
 
 ## Quickstart

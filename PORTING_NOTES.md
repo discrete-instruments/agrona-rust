@@ -1,4 +1,4 @@
-# Agrona Rust Port (`agrona` v2.10.0)
+# Agrona Rust Port (`agrona` v2.11.0)
 
 Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Java repository intact alongside the Cargo workspace (`Cargo.toml` + `crates/`).
 
@@ -66,4 +66,10 @@ Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Jav
   - `CountersReader::for_each_metadata` passes zero-copy key views directly into `meta_data_buffer`; `CountersManager` / `ConcurrentCountersManager` add `allocate_with_key_buffer`, `new_counter*`, and unwind-safe rollback; `AtomicCounter`, `UnsafeBufferPosition`, and `UnsafeBufferStatusIndicator` verify alignment/bounds in `new()` and auto-derive `Send`/`Sync` from the backing `AtomicBuffer`.
 - **Windows Native FFI & `no_std` + `alloc` Support**:
   - `crates/agrona/src/sys.rs`, `io_util.rs`, `mark_file.rs`, `concurrent/affinity.rs`, and `concurrent/shutdown_barrier.rs` now support native Windows Win32 APIs (`CreateFileMappingW`/`MapViewOfFile`, `SetThreadAffinityMask`/`GetProcessAffinityMask`, `SetConsoleCtrlHandler`) without external dependencies.
-  - `Cargo.toml` splits `default = ["std"]` and `std = ["alloc"]`, enabling pure `core` builds (`--no-default-features` for `checksum`, `hints`, `managed_resource`, core `semantic_version`) and `no_std + alloc` builds (`--no-default-features --features alloc` for `buffer`, `collections`, `concurrent::{ringbuffer, broadcast, queues}`, `deadline_timer_wheel`, `ascii_encoding`, `bit_util`, `sbe`, `verify`, `strings`, and `error`), replacing `f64::ceil` with pure `core` `ceil_nonneg_usize`.
+  - `Cargo.toml` splits `default = ["std"]` and `std = ["alloc"]`, enabling pure `core` builds (`--no-default-features` for `checksum`, `concurrent::clocks` traits + `Cached*Clock`/`FnClock`, `CachePadded`, `NoOpLock`, `hints`, `managed_resource`, core `semantic_version`) and `no_std + alloc` builds (`--no-default-features --features alloc` for `buffer`, `collections`, `concurrent::{ringbuffer, broadcast, queues}`, `deadline_timer_wheel`, `ascii_encoding`, `bit_util`, `sbe`, `verify`, `strings`, and `error`), replacing `f64::ceil` with pure `core` `ceil_nonneg_usize`.
+- **Aeron Shared-Memory & RAII Ergonomics**:
+  - Added `BufferSlice<B>` for partitioning owned shared mappings (`Arc<MappedFile>`) across independent IPC handles without `unsafe`.
+  - Added `AtomicBuffer::{set_memory_relaxed, put_buffer_relaxed}` plus little-endian atomic helpers (`get_i{32,64}_{opaque,acquire}_le`, `put_i{32,64}_{opaque,release}_le`).
+  - Added RAII `RingBufferClaim` (`try_claim_guard`, auto-abort on `Drop`) and `BroadcastTransmitter::transmit_with`.
+  - Added `IoUtil::page_size()` and `MappedFile::{pre_touch, pre_touch_write, advise, lock_memory, unlock_memory}` (`madvise`/`mlock` on Unix, `VirtualLock` on Windows).
+  - Added `CountersReader::{for_each_with_type_id, find_by_type_id_and_key}`, `CountersManager::new_position*`, and `ConcurrentCountersManager::{new_counter*, new_position*}`.
