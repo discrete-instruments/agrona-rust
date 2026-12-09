@@ -8,5 +8,5 @@ repository.workspace = true
 publish = false
 description = "Concurrency stress tests ported from Agrona JCStress suite"
 
-[dependencies]
+[dev-dependencies]
 agrona = { path = "../agrona" }

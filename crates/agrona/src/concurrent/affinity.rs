@@ -53,7 +53,7 @@ impl ThreadAffinity {
         }
         #[cfg(windows)]
         {
-            let bits_per_group = usize::BITS as u32;
+            let bits_per_group = usize::BITS;
             let target_group = (cpus[0] as u32 / bits_per_group) as u16;
             let mut mask = 0usize;
             for (i, &cpu) in cpus.iter().enumerate() {

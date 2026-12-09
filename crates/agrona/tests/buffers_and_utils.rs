@@ -296,14 +296,7 @@ fn test_deadline_timer_wheel_commit_414_and_growth() {
     let mut abort_once = true;
     let mut total = 0usize;
     while wheel.timer_count() > 0 {
-        total += wheel.poll(10, 10, |_, _, _, _| {
-            if abort_once {
-                abort_once = false;
-                false
-            } else {
-                true
-            }
-        });
+        total += wheel.poll(10, 10, |_, _, _, _| !std::mem::take(&mut abort_once));
     }
     assert_eq!(total, 19);
 }
