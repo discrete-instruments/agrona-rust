@@ -1,5 +1,7 @@
-use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+use alloc::alloc::Layout;
+use alloc::{boxed::Box, string::ToString, vec};
 use core::fmt;
+use core::iter::FusedIterator;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::Index;
@@ -7,7 +9,9 @@ use core::ops::Index;
 use crate::bit_util::BitUtil;
 use crate::collections::bitset::{BitSet, BitSetOnesIter};
 use crate::collections::hashing::DEFAULT_LOAD_FACTOR;
-use crate::collections::{validate_load_factor, PrimitiveInt};
+use crate::collections::{
+    alloc_uninit_slice, table_capacity_for, validate_load_factor, PrimitiveInt,
+};
 use crate::error::AgronaError;
 
 /// Open-addressing hash map from primitive integer keys to inline Rust values `V`.
@@ -38,24 +42,22 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
         let cap = BitUtil::find_next_positive_power_of_two_usize(
             initial_capacity.max(Self::MIN_CAPACITY),
         )
+        .filter(|&c| {
+            Layout::array::<K>(c).is_ok()
+                && Layout::array::<MaybeUninit<V>>(c).is_ok()
+                && Layout::array::<u64>(c.div_ceil(64)).is_ok()
+        })
         .ok_or_else(|| AgronaError::InvalidArgument("initial_capacity overflow".to_string()))?;
 
-        let values = Self::alloc_uninit_values(cap);
+        let values = alloc_uninit_slice(cap);
         Ok(Self {
             occupied: BitSet::new(cap),
             keys: vec![K::ZERO; cap].into_boxed_slice(),
             values,
             load_factor,
-            resize_threshold: (cap as f32 * load_factor) as usize,
+            resize_threshold: ((cap as f32 * load_factor) as usize).max(1),
             size: 0,
         })
-    }
-
-    fn alloc_uninit_values(cap: usize) -> Box<[MaybeUninit<V>]> {
-        let mut v = Vec::with_capacity(cap);
-        // SAFETY: `MaybeUninit<V>` does not require initialization.
-        unsafe { v.set_len(cap) };
-        v.into_boxed_slice()
     }
 
     #[inline]
@@ -97,6 +99,42 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
             }
             index = (index + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn find_empty_slot(&self, key: K) -> usize {
+        let mask = self.mask();
+        let mut index = key.hash_masked(mask);
+        while unsafe { self.occupied.get_unchecked(index) } {
+            index = (index + 1) & mask;
+        }
+        index
+    }
+
+    #[inline]
+    fn insert_vacant(&mut self, mut idx: usize, key: K, value: V) -> usize {
+        if self.size + 1 > self.resize_threshold {
+            self.increase_capacity();
+            idx = self.find_empty_slot(key);
+        }
+        // SAFETY: `idx` is in bounds and currently vacant.
+        unsafe {
+            *self.keys.get_unchecked_mut(idx) = key;
+            self.values.get_unchecked_mut(idx).write(value);
+            self.occupied.set_unchecked(idx);
+        }
+        self.size += 1;
+        idx
+    }
+
+    #[inline]
+    fn remove_at(&mut self, idx: usize) -> V {
+        // SAFETY: `idx` is occupied.
+        let old = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+        unsafe { self.occupied.clear_unchecked(idx) };
+        self.size -= 1;
+        self.compact_chain(idx);
+        old
     }
 
     #[inline]
@@ -159,66 +197,38 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
 
     #[inline]
     pub fn put(&mut self, key: K, value: V) -> Option<V> {
-        let (mut idx, found) = self.find_slot(key);
+        let (idx, found) = self.find_slot(key);
         if found {
             // SAFETY: `idx` is occupied.
             let old = unsafe { self.values.get_unchecked(idx).assume_init_read() };
             unsafe { self.values.get_unchecked_mut(idx).write(value) };
             Some(old)
         } else {
-            if self.size + 1 > self.resize_threshold {
-                self.increase_capacity();
-                idx = self.find_slot(key).0;
-            }
-            // SAFETY: `idx` is in bounds and currently vacant.
-            unsafe {
-                *self.keys.get_unchecked_mut(idx) = key;
-                self.values.get_unchecked_mut(idx).write(value);
-                self.occupied.set_unchecked(idx);
-            }
-            self.size += 1;
+            self.insert_vacant(idx, key, value);
             None
         }
     }
 
     #[inline]
     pub fn put_if_absent(&mut self, key: K, value: V) -> Option<&V> {
-        let (mut idx, found) = self.find_slot(key);
+        let (idx, found) = self.find_slot(key);
         if found {
             Some(unsafe { self.values.get_unchecked(idx).assume_init_ref() })
         } else {
-            if self.size + 1 > self.resize_threshold {
-                self.increase_capacity();
-                idx = self.find_slot(key).0;
-            }
-            unsafe {
-                *self.keys.get_unchecked_mut(idx) = key;
-                self.values.get_unchecked_mut(idx).write(value);
-                self.occupied.set_unchecked(idx);
-            }
-            self.size += 1;
+            self.insert_vacant(idx, key, value);
             None
         }
     }
 
     #[inline]
     pub fn compute_if_absent<F: FnOnce(K) -> V>(&mut self, key: K, mapping_fn: F) -> &mut V {
-        let (mut idx, found) = self.find_slot(key);
+        let (idx, found) = self.find_slot(key);
         if found {
             return unsafe { self.values.get_unchecked_mut(idx).assume_init_mut() };
         }
         let val = mapping_fn(key);
-        if self.size + 1 > self.resize_threshold {
-            self.increase_capacity();
-            idx = self.find_slot(key).0;
-        }
-        unsafe {
-            *self.keys.get_unchecked_mut(idx) = key;
-            self.values.get_unchecked_mut(idx).write(val);
-            self.occupied.set_unchecked(idx);
-        }
-        self.size += 1;
-        unsafe { self.values.get_unchecked_mut(idx).assume_init_mut() }
+        let inserted = self.insert_vacant(idx, key, val);
+        unsafe { self.values.get_unchecked_mut(inserted).assume_init_mut() }
     }
 
     pub fn replace(&mut self, key: K, value: V) -> Option<V> {
@@ -253,12 +263,7 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
         if !found {
             return None;
         }
-        // SAFETY: `idx` is occupied.
-        let old = unsafe { self.values.get_unchecked(idx).assume_init_read() };
-        unsafe { self.occupied.clear_unchecked(idx) };
-        self.size -= 1;
-        self.compact_chain(idx);
-        Some(old)
+        Some(self.remove_at(idx))
     }
 
     /// Removes `key`, returning `true` if `key` was present (including when `V = Option<T>` and
@@ -274,10 +279,7 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
     {
         let (idx, found) = self.find_slot(key);
         if found && unsafe { self.values.get_unchecked(idx).assume_init_ref() } == value {
-            let old = unsafe { self.values.get_unchecked(idx).assume_init_read() };
-            unsafe { self.occupied.clear_unchecked(idx) };
-            self.size -= 1;
-            self.compact_chain(idx);
+            let old = self.remove_at(idx);
             drop(old);
             true
         } else {
@@ -294,16 +296,20 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
         let stop = (0..len)
             .find(|&i| !self.occupied.get(i))
             .expect("open-addressing table always has an empty slot");
+        let mut remaining = self.size;
         for step in (1..len).rev() {
+            if remaining == 0 {
+                break;
+            }
             let idx = (stop + step) & mask;
             if unsafe { self.occupied.get_unchecked(idx) } {
+                remaining -= 1;
                 let k = unsafe { *self.keys.get_unchecked(idx) };
-                let keep = predicate(k, unsafe { self.values.get_unchecked_mut(idx).assume_init_mut() });
+                let keep = predicate(k, unsafe {
+                    self.values.get_unchecked_mut(idx).assume_init_mut()
+                });
                 if !keep {
-                    let old = unsafe { self.values.get_unchecked(idx).assume_init_read() };
-                    unsafe { self.occupied.clear_unchecked(idx) };
-                    self.size -= 1;
-                    self.compact_chain(idx);
+                    let old = self.remove_at(idx);
                     drop(old);
                 }
             }
@@ -338,24 +344,42 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
         if self.size == 0 {
             return;
         }
-        let mut cursor = 0usize;
-        while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
-            self.size -= 1;
-            // SAFETY: bit was set in `self.occupied` and cleared before drop.
-            unsafe { self.values.get_unchecked_mut(idx).assume_init_drop() };
+        struct ClearGuard<'a, K: PrimitiveInt, V> {
+            map: &'a mut Prim2ObjectHashMap<K, V>,
+            cursor: usize,
         }
+        impl<K: PrimitiveInt, V> Drop for ClearGuard<'_, K, V> {
+            fn drop(&mut self) {
+                while let Some(idx) = self.map.occupied.take_next_one(&mut self.cursor) {
+                    self.map.size -= 1;
+                    if core::mem::needs_drop::<V>() {
+                        unsafe { self.map.values.get_unchecked_mut(idx).assume_init_drop() };
+                    }
+                }
+            }
+        }
+        if !core::mem::needs_drop::<V>() {
+            self.occupied.clear_all();
+            self.size = 0;
+            return;
+        }
+        let mut guard = ClearGuard {
+            map: self,
+            cursor: 0,
+        };
+        while let Some(idx) = guard.map.occupied.take_next_one(&mut guard.cursor) {
+            guard.map.size -= 1;
+            // SAFETY: bit was set in `occupied` and cleared before drop.
+            unsafe { guard.map.values.get_unchecked_mut(idx).assume_init_drop() };
+        }
+        core::mem::forget(guard);
     }
 
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size.saturating_add(additional);
         if needed > self.resize_threshold {
-            let min_cap = crate::collections::ceil_nonneg_usize(needed as f64 / self.load_factor as f64)
-                .max(Self::MIN_CAPACITY);
-            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(min_cap)
+            let new_cap = table_capacity_for(needed, self.load_factor, Self::MIN_CAPACITY)
                 .expect("capacity overflow");
-            while ((new_cap as f32 * self.load_factor) as usize) < needed {
-                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-            }
             if new_cap > self.keys.len() {
                 self.rehash(new_cap);
             }
@@ -363,12 +387,8 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = crate::collections::ceil_nonneg_usize((self.size as f64) / (self.load_factor as f64));
-        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
+        let new_cap = table_capacity_for(self.size, self.load_factor, Self::MIN_CAPACITY)
             .expect("capacity overflow");
-        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
-            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-        }
         if new_cap < self.keys.len() {
             self.rehash(new_cap);
         }
@@ -382,30 +402,35 @@ impl<K: PrimitiveInt, V> Prim2ObjectHashMap<K, V> {
     }
 
     fn rehash(&mut self, new_capacity: usize) {
+        assert!(
+            Layout::array::<K>(new_capacity).is_ok()
+                && Layout::array::<MaybeUninit<V>>(new_capacity).is_ok()
+                && Layout::array::<u64>(new_capacity.div_ceil(64)).is_ok(),
+            "capacity layout overflow"
+        );
         let mut new_occupied = BitSet::new(new_capacity);
         let mut new_keys = vec![K::ZERO; new_capacity].into_boxed_slice();
-        let mut new_values = Self::alloc_uninit_values(new_capacity);
+        let mut new_values = alloc_uninit_slice(new_capacity);
         let mask = new_capacity - 1;
 
         for idx in self.occupied.iter_ones() {
-            let k = self.keys[idx];
-            let v = unsafe { self.values[idx].assume_init_read() };
+            let k = unsafe { *self.keys.get_unchecked(idx) };
+            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
             let mut dst = k.hash_masked(mask);
-            while new_occupied.get(dst) {
+            while unsafe { new_occupied.get_unchecked(dst) } {
                 dst = (dst + 1) & mask;
             }
-            new_keys[dst] = k;
-            new_values[dst].write(v);
-            new_occupied.set(dst);
+            unsafe {
+                *new_keys.get_unchecked_mut(dst) = k;
+                new_values.get_unchecked_mut(dst).write(v);
+                new_occupied.set_unchecked(dst);
+            }
         }
 
-        // Old values were moved out via `assume_init_read`; clear `occupied` before replacing so
-        // `Drop` won't double-drop anything.
-        self.occupied.clear_all();
         self.occupied = new_occupied;
         self.keys = new_keys;
         self.values = new_values;
-        self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
+        self.resize_threshold = ((new_capacity as f32 * self.load_factor) as usize).max(1);
     }
 
     #[inline]
@@ -453,7 +478,9 @@ impl<K: PrimitiveInt, V> Default for Prim2ObjectHashMap<K, V> {
 
 impl<K: PrimitiveInt, V> Drop for Prim2ObjectHashMap<K, V> {
     fn drop(&mut self) {
-        self.clear();
+        if core::mem::needs_drop::<V>() {
+            self.clear();
+        }
     }
 }
 
@@ -510,7 +537,9 @@ impl<'a, K: PrimitiveInt, V> Iterator for Prim2ObjectIter<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         let idx = self.ones.next()?;
         self.remaining -= 1;
-        Some((self.keys[idx], unsafe { self.values[idx].assume_init_ref() }))
+        Some((self.keys[idx], unsafe {
+            self.values[idx].assume_init_ref()
+        }))
     }
 
     #[inline]
@@ -520,6 +549,7 @@ impl<'a, K: PrimitiveInt, V> Iterator for Prim2ObjectIter<'a, K, V> {
 }
 
 impl<K: PrimitiveInt, V> ExactSizeIterator for Prim2ObjectIter<'_, K, V> {}
+impl<K: PrimitiveInt, V> FusedIterator for Prim2ObjectIter<'_, K, V> {}
 
 pub struct Prim2ObjectIterMut<'a, K: PrimitiveInt, V> {
     ones: BitSetOnesIter<'a>,
@@ -551,6 +581,7 @@ impl<'a, K: PrimitiveInt, V> Iterator for Prim2ObjectIterMut<'a, K, V> {
 }
 
 impl<K: PrimitiveInt, V> ExactSizeIterator for Prim2ObjectIterMut<'_, K, V> {}
+impl<K: PrimitiveInt, V> FusedIterator for Prim2ObjectIterMut<'_, K, V> {}
 
 impl<K: PrimitiveInt, V> Index<K> for Prim2ObjectHashMap<K, V> {
     type Output = V;
@@ -565,10 +596,9 @@ impl<K: PrimitiveInt, V> FromIterator<(K, V)> for Prim2ObjectHashMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut map = Self::new();
-        if lower > 0 {
-            map.reserve(lower);
-        }
+        let cap = table_capacity_for(lower, DEFAULT_LOAD_FACTOR, Self::MIN_CAPACITY)
+            .expect("capacity overflow");
+        let mut map = Self::with_capacity(cap, DEFAULT_LOAD_FACTOR).expect("valid map config");
         for (k, v) in iter {
             map.put(k, v);
         }
@@ -637,13 +667,26 @@ impl<K: PrimitiveInt, V> Iterator for Prim2ObjectIntoIter<K, V> {
 }
 
 impl<K: PrimitiveInt, V> ExactSizeIterator for Prim2ObjectIntoIter<K, V> {}
+impl<K: PrimitiveInt, V> FusedIterator for Prim2ObjectIntoIter<K, V> {}
 
 impl<K: PrimitiveInt, V> Drop for Prim2ObjectIntoIter<K, V> {
     fn drop(&mut self) {
-        while let Some(idx) = self.occupied.take_next_one(&mut self.word_cursor) {
-            self.remaining -= 1;
-            unsafe { self.values.get_unchecked_mut(idx).assume_init_drop() };
+        if !core::mem::needs_drop::<V>() {
+            return;
         }
+        struct DropGuard<'a, K: PrimitiveInt, V>(&'a mut Prim2ObjectIntoIter<K, V>);
+        impl<K: PrimitiveInt, V> Drop for DropGuard<'_, K, V> {
+            fn drop(&mut self) {
+                while let Some(idx) = self.0.occupied.take_next_one(&mut self.0.word_cursor) {
+                    unsafe { self.0.values.get_unchecked_mut(idx).assume_init_drop() };
+                }
+            }
+        }
+        let guard = DropGuard(self);
+        while let Some(idx) = guard.0.occupied.take_next_one(&mut guard.0.word_cursor) {
+            unsafe { guard.0.values.get_unchecked_mut(idx).assume_init_drop() };
+        }
+        core::mem::forget(guard);
     }
 }
 
@@ -756,12 +799,22 @@ impl<'a, K: PrimitiveInt, V> Prim2ObjectOccupiedEntry<'a, K, V> {
 
     #[inline]
     pub fn get_mut(&mut self) -> &mut V {
-        unsafe { self.map.values.get_unchecked_mut(self.index).assume_init_mut() }
+        unsafe {
+            self.map
+                .values
+                .get_unchecked_mut(self.index)
+                .assume_init_mut()
+        }
     }
 
     #[inline]
     pub fn into_mut(self) -> &'a mut V {
-        unsafe { self.map.values.get_unchecked_mut(self.index).assume_init_mut() }
+        unsafe {
+            self.map
+                .values
+                .get_unchecked_mut(self.index)
+                .assume_init_mut()
+        }
     }
 
     #[inline]
@@ -773,11 +826,7 @@ impl<'a, K: PrimitiveInt, V> Prim2ObjectOccupiedEntry<'a, K, V> {
 
     #[inline]
     pub fn remove(self) -> V {
-        let old = unsafe { self.map.values.get_unchecked(self.index).assume_init_read() };
-        unsafe { self.map.occupied.clear_unchecked(self.index) };
-        self.map.size -= 1;
-        self.map.compact_chain(self.index);
-        old
+        self.map.remove_at(self.index)
     }
 
     #[inline]
@@ -795,17 +844,7 @@ impl<'a, K: PrimitiveInt, V> Prim2ObjectVacantEntry<'a, K, V> {
 
     #[inline]
     pub fn insert(self, value: V) -> &'a mut V {
-        let mut idx = self.index;
-        if self.map.size + 1 > self.map.resize_threshold {
-            self.map.increase_capacity();
-            idx = self.map.find_slot(self.key).0;
-        }
-        unsafe {
-            *self.map.keys.get_unchecked_mut(idx) = self.key;
-            self.map.values.get_unchecked_mut(idx).write(value);
-            self.map.occupied.set_unchecked(idx);
-        }
-        self.map.size += 1;
+        let idx = self.map.insert_vacant(self.index, self.key, value);
         unsafe { self.map.values.get_unchecked_mut(idx).assume_init_mut() }
     }
 }

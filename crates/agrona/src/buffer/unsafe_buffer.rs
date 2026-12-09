@@ -1,13 +1,13 @@
-use core::cmp::Ordering;
-use core::hash::{Hash, Hasher};
-use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::buffer::{
-    check_bounds, compare_slices_signed, AtomicBuffer, DirectBuffer, MutableDirectBuffer,
+    check_bounds, impl_buffer_cmp_hash, AtomicBuffer, DirectBuffer, MutableDirectBuffer,
     ATOMIC_ALIGNMENT,
 };
+
+#[repr(align(8))]
+struct Align8;
 
 /// Raw pointer-backed non-owning view implementing [`DirectBuffer`], [`MutableDirectBuffer`], and
 /// [`AtomicBuffer`].
@@ -26,10 +26,8 @@ impl UnsafeBuffer {
     /// Creates an empty zero-capacity buffer (aligned to `Self::ALIGNMENT`).
     #[inline]
     pub const fn empty() -> Self {
-        // SAFETY: `Self::ALIGNMENT` is 8 (non-zero).
-        let aligned_dangling = unsafe { NonNull::new_unchecked(Self::ALIGNMENT as *mut u8) };
         Self {
-            ptr: aligned_dangling,
+            ptr: NonNull::<Align8>::dangling().cast(),
             capacity: 0,
         }
     }
@@ -37,7 +35,9 @@ impl UnsafeBuffer {
     /// Re-wraps this handle over `[0 .. buf.capacity()]` of another buffer.
     ///
     /// # Safety
-    /// Caller must ensure `buf` outlives all uses of this `UnsafeBuffer` and respects Rust aliasing.
+    /// Caller must ensure `buf` outlives all uses of this `UnsafeBuffer`, has writable provenance
+    /// if mutated or written atomically (this wrapper does not preserve `assert_writable`), and
+    /// respects Rust aliasing across any `Copy`/`slice` duplicates.
     #[inline]
     pub unsafe fn wrap_buffer(&mut self, buf: &dyn DirectBuffer) {
         self.wrap_raw(buf.as_ptr() as *mut u8, buf.capacity());
@@ -46,9 +46,14 @@ impl UnsafeBuffer {
     /// Re-wraps this handle over `[offset .. offset + length]` of another buffer.
     ///
     /// # Safety
-    /// Caller must ensure `buf` outlives all uses of this `UnsafeBuffer` and respects Rust aliasing.
+    /// Same safety invariants as [`Self::wrap_buffer`].
     #[inline]
-    pub unsafe fn wrap_buffer_range(&mut self, buf: &dyn DirectBuffer, offset: usize, length: usize) {
+    pub unsafe fn wrap_buffer_range(
+        &mut self,
+        buf: &dyn DirectBuffer,
+        offset: usize,
+        length: usize,
+    ) {
         check_bounds(offset, length, buf.capacity());
         if length == 0 {
             *self = Self::empty();
@@ -60,8 +65,9 @@ impl UnsafeBuffer {
     /// Wraps a raw memory region of `capacity` bytes.
     ///
     /// # Safety
-    /// If `capacity > 0`, `ptr` must be non-null and valid for reads/writes (and concurrent atomic
-    /// accesses if used via [`AtomicBuffer`]) for `capacity` bytes for the lifetime of this handle.
+    /// If `capacity > 0`, `ptr` must be non-null, have writable provenance for any mutating or
+    /// atomic write operations, and remain valid for `capacity` bytes for the lifetime of this
+    /// handle and all `Copy`/`slice` duplicates while upholding Rust aliasing rules.
     #[inline]
     pub unsafe fn from_raw_parts(ptr: *mut u8, capacity: usize) -> Self {
         if capacity == 0 {
@@ -90,41 +96,27 @@ impl UnsafeBuffer {
         if length == 0 {
             Self::empty()
         } else {
-            // SAFETY: `offset + length <= self.capacity` checked above.
-            unsafe { Self::from_raw_parts(self.ptr.as_ptr().add(offset), length) }
+            Self {
+                // SAFETY: `offset + length <= self.capacity` and `self.ptr` is non-null.
+                ptr: unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(offset)) },
+                capacity: length,
+            }
         }
     }
 
     #[inline]
-    pub fn wrap_slice(slice: &[u8]) -> UnsafeBufferRef<'_> {
-        UnsafeBufferRef {
-            inner: if slice.is_empty() {
-                Self::empty()
-            } else {
-                Self {
-                    // SAFETY: non-empty slice has non-null pointer.
-                    ptr: unsafe { NonNull::new_unchecked(slice.as_ptr() as *mut u8) },
-                    capacity: slice.len(),
-                }
-            },
-            _marker: PhantomData,
-        }
+    pub const fn wrap_slice(slice: &[u8]) -> UnsafeBufferRef<'_> {
+        UnsafeBufferRef { slice }
+    }
+
+    #[inline]
+    pub const fn capacity(&self) -> usize {
+        self.capacity
     }
 
     #[inline]
     pub fn wrap_slice_mut(slice: &mut [u8]) -> UnsafeBufferMut<'_> {
-        UnsafeBufferMut {
-            inner: if slice.is_empty() {
-                Self::empty()
-            } else {
-                Self {
-                    // SAFETY: non-empty slice has non-null pointer.
-                    ptr: unsafe { NonNull::new_unchecked(slice.as_mut_ptr()) },
-                    capacity: slice.len(),
-                }
-            },
-            _marker: PhantomData,
-        }
+        UnsafeBufferMut { slice }
     }
 }
 
@@ -135,7 +127,7 @@ impl Default for UnsafeBuffer {
     }
 }
 
-impl DirectBuffer for UnsafeBuffer {
+unsafe impl DirectBuffer for UnsafeBuffer {
     #[inline]
     fn capacity(&self) -> usize {
         self.capacity
@@ -147,102 +139,63 @@ impl DirectBuffer for UnsafeBuffer {
     }
 }
 
-impl MutableDirectBuffer for UnsafeBuffer {
+unsafe impl MutableDirectBuffer for UnsafeBuffer {
     #[inline]
     fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 }
 
-impl AtomicBuffer for UnsafeBuffer {
+unsafe impl AtomicBuffer for UnsafeBuffer {
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     #[inline]
     fn raw_ptr(&self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 }
 
-impl PartialEq for UnsafeBuffer {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for UnsafeBuffer {}
-
-impl PartialOrd for UnsafeBuffer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for UnsafeBuffer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_slices_signed(self.as_slice(), other.as_slice())
-    }
-}
-
-impl Hash for UnsafeBuffer {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
+impl_buffer_cmp_hash!(UnsafeBuffer);
 
 /// Lifetime-bound read-only wrapper around `&'a [u8]`.
 #[derive(Debug, Clone, Copy)]
 pub struct UnsafeBufferRef<'a> {
-    inner: UnsafeBuffer,
-    _marker: PhantomData<&'a [u8]>,
+    slice: &'a [u8],
 }
 
 impl<'a> UnsafeBufferRef<'a> {
     #[inline]
-    pub fn new(slice: &'a [u8]) -> Self {
-        UnsafeBuffer::wrap_slice(slice)
+    pub const fn empty() -> Self {
+        Self { slice: &[] }
+    }
+
+    #[inline]
+    pub const fn new(slice: &'a [u8]) -> Self {
+        Self { slice }
     }
 }
 
-impl DirectBuffer for UnsafeBufferRef<'_> {
+unsafe impl DirectBuffer for UnsafeBufferRef<'_> {
     #[inline]
     fn capacity(&self) -> usize {
-        self.inner.capacity()
+        self.slice.len()
     }
 
     #[inline]
     fn as_ptr(&self) -> *const u8 {
-        self.inner.as_ptr()
+        self.slice.as_ptr()
     }
 }
 
-impl PartialEq for UnsafeBufferRef<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for UnsafeBufferRef<'_> {}
-
-impl PartialOrd for UnsafeBufferRef<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for UnsafeBufferRef<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_slices_signed(self.as_slice(), other.as_slice())
-    }
-}
-
-impl Hash for UnsafeBufferRef<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
+impl_buffer_cmp_hash!(UnsafeBufferRef<'_>);
 
 impl AsRef<[u8]> for UnsafeBufferRef<'_> {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        self.as_slice()
+        self.slice
     }
 }
 
@@ -251,7 +204,7 @@ impl Deref for UnsafeBufferRef<'_> {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.as_slice()
+        self.slice
     }
 }
 
@@ -262,83 +215,51 @@ impl<'a> From<&'a [u8]> for UnsafeBufferRef<'a> {
     }
 }
 
-/// Lifetime-bound mutable wrapper around `&'a mut [u8]`.
+/// Lifetime-bound exclusive mutable wrapper around `&'a mut [u8]`.
 #[derive(Debug)]
 pub struct UnsafeBufferMut<'a> {
-    inner: UnsafeBuffer,
-    _marker: PhantomData<&'a mut [u8]>,
+    slice: &'a mut [u8],
 }
 
 impl<'a> UnsafeBufferMut<'a> {
     #[inline]
     pub fn new(slice: &'a mut [u8]) -> Self {
-        UnsafeBuffer::wrap_slice_mut(slice)
+        Self { slice }
     }
 }
 
-impl DirectBuffer for UnsafeBufferMut<'_> {
+unsafe impl DirectBuffer for UnsafeBufferMut<'_> {
     #[inline]
     fn capacity(&self) -> usize {
-        DirectBuffer::capacity(&self.inner)
+        self.slice.len()
     }
 
     #[inline]
     fn as_ptr(&self) -> *const u8 {
-        self.inner.as_ptr()
+        self.slice.as_ptr()
     }
 }
 
-impl MutableDirectBuffer for UnsafeBufferMut<'_> {
+unsafe impl MutableDirectBuffer for UnsafeBufferMut<'_> {
     #[inline]
     fn as_mut_ptr(&mut self) -> *mut u8 {
-        self.inner.as_mut_ptr()
+        self.slice.as_mut_ptr()
     }
 }
 
-impl AtomicBuffer for UnsafeBufferMut<'_> {
-    #[inline]
-    fn raw_ptr(&self) -> *mut u8 {
-        self.inner.raw_ptr()
-    }
-}
-
-impl PartialEq for UnsafeBufferMut<'_> {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for UnsafeBufferMut<'_> {}
-
-impl PartialOrd for UnsafeBufferMut<'_> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for UnsafeBufferMut<'_> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_slices_signed(self.as_slice(), other.as_slice())
-    }
-}
-
-impl Hash for UnsafeBufferMut<'_> {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
+impl_buffer_cmp_hash!(UnsafeBufferMut<'_>);
 
 impl AsRef<[u8]> for UnsafeBufferMut<'_> {
     #[inline]
     fn as_ref(&self) -> &[u8] {
-        self.as_slice()
+        self.slice
     }
 }
 
 impl AsMut<[u8]> for UnsafeBufferMut<'_> {
     #[inline]
     fn as_mut(&mut self) -> &mut [u8] {
-        self.as_mut_slice()
+        self.slice
     }
 }
 
@@ -347,14 +268,14 @@ impl Deref for UnsafeBufferMut<'_> {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.as_slice()
+        self.slice
     }
 }
 
 impl DerefMut for UnsafeBufferMut<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut [u8] {
-        self.as_mut_slice()
+        self.slice
     }
 }
 

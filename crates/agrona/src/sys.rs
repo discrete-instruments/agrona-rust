@@ -6,10 +6,28 @@
 pub mod unix {
     use core::ffi::{c_int, c_long, c_void};
 
-    #[cfg(any(target_pointer_width = "64", target_vendor = "apple"))]
+    #[cfg(any(
+        target_pointer_width = "64",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_env = "musl",
+        target_arch = "riscv32"
+    ))]
     pub type OffT = i64;
-    #[cfg(not(any(target_pointer_width = "64", target_vendor = "apple")))]
-    pub type OffT = isize;
+    #[cfg(not(any(
+        target_pointer_width = "64",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_env = "musl",
+        target_arch = "riscv32"
+    )))]
+    pub type OffT = c_long;
 
     #[cfg(target_vendor = "apple")]
     pub mod consts {
@@ -28,6 +46,9 @@ pub mod unix {
         pub const EINTR: i32 = 4;
         pub const EAGAIN: i32 = 35;
         pub const EINVAL: i32 = 22;
+        pub const F_GETFD: i32 = 1;
+        pub const F_SETFD: i32 = 2;
+        pub const FD_CLOEXEC: i32 = 1;
         pub const F_GETFL: i32 = 3;
         pub const F_SETFL: i32 = 4;
         pub const O_NONBLOCK: i32 = 0x0004;
@@ -53,19 +74,52 @@ pub mod unix {
         pub const EINTR: i32 = 4;
         pub const EAGAIN: i32 = 11;
         pub const EINVAL: i32 = 22;
+        pub const F_GETFD: i32 = 1;
+        pub const F_SETFD: i32 = 2;
+        pub const FD_CLOEXEC: i32 = 1;
         pub const F_GETFL: i32 = 3;
         pub const F_SETFL: i32 = 4;
         #[cfg(any(target_arch = "mips", target_arch = "mips64"))]
         pub const O_NONBLOCK: i32 = 0x0080;
-        #[cfg(any(target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc64"))]
-        pub const O_NONBLOCK: i32 = 0x0800;
+        #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+        pub const O_NONBLOCK: i32 = 0x4000;
         #[cfg(not(any(
             target_arch = "mips",
             target_arch = "mips64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
+            target_arch = "sparc",
             target_arch = "sparc64"
         )))]
+        pub const O_NONBLOCK: i32 = 0x0800;
+        #[cfg(any(target_arch = "sparc", target_arch = "sparc64"))]
+        pub const SA_RESTART: i32 = 0x2;
+        #[cfg(not(any(target_arch = "sparc", target_arch = "sparc64")))]
+        pub const SA_RESTART: i32 = 0x1000_0000;
+        pub const CLOCK_REALTIME: i32 = 0;
+        pub const CLOCK_MONOTONIC: i32 = 1;
+    }
+
+    #[cfg(target_os = "android")]
+    pub mod consts {
+        pub const PROT_NONE: i32 = 0x00;
+        pub const PROT_READ: i32 = 0x01;
+        pub const PROT_WRITE: i32 = 0x02;
+        pub const MAP_SHARED: i32 = 0x0001;
+        pub const MAP_PRIVATE: i32 = 0x0002;
+        pub const MS_ASYNC: i32 = 1;
+        pub const MS_SYNC: i32 = 4;
+        pub const _SC_PAGESIZE: i32 = 39;
+        pub const _SC_NPROCESSORS_CONF: i32 = 96;
+        pub const SIGHUP: i32 = 1;
+        pub const SIGINT: i32 = 2;
+        pub const SIGTERM: i32 = 15;
+        pub const EINTR: i32 = 4;
+        pub const EAGAIN: i32 = 11;
+        pub const EINVAL: i32 = 22;
+        pub const F_GETFD: i32 = 1;
+        pub const F_SETFD: i32 = 2;
+        pub const FD_CLOEXEC: i32 = 1;
+        pub const F_GETFL: i32 = 3;
+        pub const F_SETFL: i32 = 4;
         pub const O_NONBLOCK: i32 = 0x0800;
         pub const SA_RESTART: i32 = 0x1000_0000;
         pub const CLOCK_REALTIME: i32 = 0;
@@ -89,6 +143,9 @@ pub mod unix {
         pub const EINTR: i32 = 4;
         pub const EAGAIN: i32 = 35;
         pub const EINVAL: i32 = 22;
+        pub const F_GETFD: i32 = 1;
+        pub const F_SETFD: i32 = 2;
+        pub const FD_CLOEXEC: i32 = 1;
         pub const F_GETFL: i32 = 3;
         pub const F_SETFL: i32 = 4;
         pub const O_NONBLOCK: i32 = 0x0004;
@@ -97,7 +154,35 @@ pub mod unix {
         pub const CLOCK_MONOTONIC: i32 = 4;
     }
 
-    #[cfg(any(target_os = "openbsd", target_os = "netbsd"))]
+    #[cfg(target_os = "openbsd")]
+    pub mod consts {
+        pub const PROT_NONE: i32 = 0x00;
+        pub const PROT_READ: i32 = 0x01;
+        pub const PROT_WRITE: i32 = 0x02;
+        pub const MAP_SHARED: i32 = 0x0001;
+        pub const MAP_PRIVATE: i32 = 0x0002;
+        pub const MS_ASYNC: i32 = 0x0001;
+        pub const MS_SYNC: i32 = 0x0002;
+        pub const _SC_PAGESIZE: i32 = 28;
+        pub const _SC_NPROCESSORS_CONF: i32 = 502;
+        pub const SIGHUP: i32 = 1;
+        pub const SIGINT: i32 = 2;
+        pub const SIGTERM: i32 = 15;
+        pub const EINTR: i32 = 4;
+        pub const EAGAIN: i32 = 35;
+        pub const EINVAL: i32 = 22;
+        pub const F_GETFD: i32 = 1;
+        pub const F_SETFD: i32 = 2;
+        pub const FD_CLOEXEC: i32 = 1;
+        pub const F_GETFL: i32 = 3;
+        pub const F_SETFL: i32 = 4;
+        pub const O_NONBLOCK: i32 = 0x0004;
+        pub const SA_RESTART: i32 = 0x0002;
+        pub const CLOCK_REALTIME: i32 = 0;
+        pub const CLOCK_MONOTONIC: i32 = 3;
+    }
+
+    #[cfg(target_os = "netbsd")]
     pub mod consts {
         pub const PROT_NONE: i32 = 0x00;
         pub const PROT_READ: i32 = 0x01;
@@ -107,13 +192,16 @@ pub mod unix {
         pub const MS_ASYNC: i32 = 0x0001;
         pub const MS_SYNC: i32 = 0x0004;
         pub const _SC_PAGESIZE: i32 = 28;
-        pub const _SC_NPROCESSORS_CONF: i32 = 502;
+        pub const _SC_NPROCESSORS_CONF: i32 = 1001;
         pub const SIGHUP: i32 = 1;
         pub const SIGINT: i32 = 2;
         pub const SIGTERM: i32 = 15;
         pub const EINTR: i32 = 4;
         pub const EAGAIN: i32 = 35;
         pub const EINVAL: i32 = 22;
+        pub const F_GETFD: i32 = 1;
+        pub const F_SETFD: i32 = 2;
+        pub const FD_CLOEXEC: i32 = 1;
         pub const F_GETFL: i32 = 3;
         pub const F_SETFL: i32 = 4;
         pub const O_NONBLOCK: i32 = 0x0004;
@@ -125,6 +213,7 @@ pub mod unix {
     #[cfg(not(any(
         target_vendor = "apple",
         target_os = "linux",
+        target_os = "android",
         target_os = "freebsd",
         target_os = "dragonfly",
         target_os = "openbsd",
@@ -146,6 +235,9 @@ pub mod unix {
         pub const EINTR: i32 = 4;
         pub const EAGAIN: i32 = 11;
         pub const EINVAL: i32 = 22;
+        pub const F_GETFD: i32 = 1;
+        pub const F_SETFD: i32 = 2;
+        pub const FD_CLOEXEC: i32 = 1;
         pub const F_GETFL: i32 = 3;
         pub const F_SETFL: i32 = 4;
         pub const O_NONBLOCK: i32 = 0x0800;
@@ -181,7 +273,31 @@ pub mod unix {
     #[repr(C)]
     #[derive(Clone, Copy)]
     pub struct Timespec {
+        #[cfg(any(
+            target_pointer_width = "64",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_arch = "riscv32",
+            all(target_os = "linux", target_env = "musl")
+        ))]
         pub tv_sec: i64,
+        #[cfg(not(any(
+            target_pointer_width = "64",
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_arch = "riscv32",
+            all(target_os = "linux", target_env = "musl")
+        )))]
+        pub tv_sec: c_long,
+        #[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+        pub tv_nsec: i64,
+        #[cfg(not(all(target_arch = "x86_64", target_pointer_width = "32")))]
         pub tv_nsec: c_long,
     }
 
@@ -195,11 +311,24 @@ pub mod unix {
         pub sa_flags: c_int,
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "riscv32",
+            target_arch = "powerpc64",
+            target_arch = "powerpc"
+        ),
+        not(target_env = "uclibc")
+    ))]
     #[repr(C)]
     pub struct SigAction {
         pub sa_handler: usize,
-        pub sa_mask: [u64; 16],
+        pub sa_mask: [core::ffi::c_ulong; 128 / core::mem::size_of::<core::ffi::c_ulong>()],
         pub sa_flags: c_int,
         pub sa_restorer: usize,
     }
@@ -214,6 +343,7 @@ pub mod unix {
             offset: OffT,
         ) -> *mut c_void;
         pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        #[cfg_attr(target_os = "netbsd", link_name = "__msync13")]
         pub fn msync(addr: *mut c_void, len: usize, flags: c_int) -> c_int;
         pub fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
         pub fn mlock(addr: *const c_void, len: usize) -> c_int;
@@ -226,30 +356,61 @@ pub mod unix {
         pub fn close(fd: c_int) -> c_int;
         pub fn signal(sig: c_int, handler: SighandlerT) -> usize;
         pub fn getpid() -> c_int;
+        #[cfg_attr(target_os = "netbsd", link_name = "__clock_gettime50")]
+        #[cfg_attr(
+            all(target_os = "linux", target_env = "musl", target_pointer_width = "32"),
+            link_name = "__clock_gettime64"
+        )]
         pub fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         pub fn __error() -> *mut c_int;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
         pub fn __errno_location() -> *mut c_int;
-        #[cfg(any(target_vendor = "apple", target_os = "linux"))]
-        pub fn sigaction(
-            sig: c_int,
-            act: *const SigAction,
-            oldact: *mut SigAction,
-        ) -> c_int;
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "android"))]
+        pub fn __errno() -> *mut c_int;
+        #[cfg(any(
+            target_vendor = "apple",
+            all(
+                target_os = "linux",
+                any(
+                    target_arch = "x86_64",
+                    target_arch = "aarch64",
+                    target_arch = "x86",
+                    target_arch = "arm",
+                    target_arch = "riscv64",
+                    target_arch = "riscv32",
+                    target_arch = "powerpc64",
+                    target_arch = "powerpc"
+                ),
+                not(target_env = "uclibc")
+            )
+        ))]
+        pub fn sigaction(sig: c_int, act: *const SigAction, oldact: *mut SigAction) -> c_int;
     }
 
     #[inline]
     pub unsafe fn last_errno() -> i32 {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         {
             *__error()
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
         {
             *__errno_location()
         }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "android"))]
+        {
+            *__errno()
+        }
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "android"
+        )))]
         {
             std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
         }
@@ -257,15 +418,27 @@ pub mod unix {
 
     #[inline]
     pub unsafe fn set_errno(val: i32) {
-        #[cfg(target_vendor = "apple")]
+        #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
         {
             *__error() = val;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
         {
             *__errno_location() = val;
         }
-        #[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+        #[cfg(any(target_os = "openbsd", target_os = "netbsd", target_os = "android"))]
+        {
+            *__errno() = val;
+        }
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "linux",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "android"
+        )))]
         {
             let _ = val;
         }
@@ -288,6 +461,14 @@ pub mod windows {
     pub type SizeT = usize;
     pub type UlongPtr = usize;
     pub type HandlerRoutine = unsafe extern "system" fn(Dword) -> Bool;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct GroupAffinity {
+        pub mask: UlongPtr,
+        pub group: u16,
+        pub reserved: [u16; 3],
+    }
 
     pub const PAGE_READONLY: Dword = 0x02;
     pub const PAGE_READWRITE: Dword = 0x04;
@@ -356,10 +537,14 @@ pub mod windows {
             lp_process_affinity_mask: *mut UlongPtr,
             lp_system_affinity_mask: *mut UlongPtr,
         ) -> Bool;
-        pub fn SetConsoleCtrlHandler(
-            handler_routine: Option<HandlerRoutine>,
-            add: Bool,
+        pub fn GetThreadGroupAffinity(h_thread: Handle, group_affinity: *mut GroupAffinity)
+            -> Bool;
+        pub fn SetThreadGroupAffinity(
+            h_thread: Handle,
+            group_affinity: *const GroupAffinity,
+            previous_group_affinity: *mut GroupAffinity,
         ) -> Bool;
+        pub fn SetConsoleCtrlHandler(handler_routine: Option<HandlerRoutine>, add: Bool) -> Bool;
         pub fn VirtualLock(lp_address: *const c_void, dw_size: SizeT) -> Bool;
         pub fn VirtualUnlock(lp_address: *const c_void, dw_size: SizeT) -> Bool;
     }

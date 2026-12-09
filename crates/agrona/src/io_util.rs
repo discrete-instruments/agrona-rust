@@ -1,12 +1,11 @@
-use core::ops::Deref;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::buffer::{AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer};
+use crate::buffer::{AtomicBuffer, UnsafeBuffer};
 use crate::error::ErrorHandler;
 
 pub const BLOCK_SIZE: usize = 4 * 1024;
@@ -86,8 +85,7 @@ pub enum MapMode {
     Private,
 }
 
-/// Safe RAII POSIX `mmap` wrapper implementing [`DirectBuffer`], [`MutableDirectBuffer`],
-/// and [`AtomicBuffer`].
+/// Safe RAII OS memory-mapped file wrapper implementing [`AtomicBuffer`].
 #[derive(Debug)]
 pub struct MappedFile {
     mapping_ptr: NonNull<u8>,
@@ -118,7 +116,33 @@ impl MappedFile {
         self.read_only
     }
 
-    /// Flushes dirty pages back to the underlying file using `msync`.
+    /// Returns a byte slice over the mapped region without atomic synchronization.
+    ///
+    /// # Safety
+    /// No other thread or process may concurrently write to or truncate the mapped region during
+    /// the returned borrow lifetime.
+    #[inline]
+    pub unsafe fn as_slice_unchecked(&self) -> &[u8] {
+        core::slice::from_raw_parts(self.user_ptr.as_ptr(), self.user_len)
+    }
+
+    /// Returns a mutable byte slice over the mapped region without atomic synchronization.
+    ///
+    /// # Safety
+    /// Requires exclusive access across all threads and processes; caller must ensure the backing
+    /// file is not concurrently truncated or mapped elsewhere without external synchronization.
+    #[inline]
+    pub unsafe fn as_mut_slice_unchecked(&mut self) -> &mut [u8] {
+        assert!(
+            !self.read_only,
+            "cannot mutably access a ReadOnly MappedFile"
+        );
+        core::slice::from_raw_parts_mut(self.user_ptr.as_ptr(), self.user_len)
+    }
+
+    /// Flushes dirty pages back to the underlying file (`msync` on Unix, `FlushViewOfFile` on
+    /// Windows). Note: on Windows `FlushViewOfFile` initiates asynchronous writeback regardless of
+    /// `synchronous`.
     pub fn flush(&self, synchronous: bool) -> io::Result<()> {
         if self.mapping_len == 0 {
             return Ok(());
@@ -174,14 +198,19 @@ impl MappedFile {
         }
         let step = os_page_size();
         let ptr = self.user_ptr.as_ptr();
+        let last = self.user_len - 1;
         let mut off = 0usize;
+        let mut last_touched = 0usize;
         while off < self.user_len {
             let b = unsafe { (&*(ptr.add(off) as *const AtomicU8)).load(Ordering::Relaxed) };
             core::hint::black_box(b);
+            last_touched = off;
             off = off.saturating_add(step);
         }
-        let tail = unsafe { (&*(ptr.add(self.user_len - 1) as *const AtomicU8)).load(Ordering::Relaxed) };
-        core::hint::black_box(tail);
+        if last > last_touched {
+            let tail = unsafe { (&*(ptr.add(last) as *const AtomicU8)).load(Ordering::Relaxed) };
+            core::hint::black_box(tail);
+        }
     }
 
     /// Faults every OS page as writable via relaxed no-op `fetch_or(0)`, preventing CoW/dirty
@@ -193,18 +222,24 @@ impl MappedFile {
         }
         let step = os_page_size();
         let ptr = self.user_ptr.as_ptr();
+        let last = self.user_len - 1;
         let mut off = 0usize;
+        let mut last_touched = 0usize;
         while off < self.user_len {
             unsafe { (&*(ptr.add(off) as *const AtomicU8)).fetch_or(0, Ordering::Relaxed) };
+            last_touched = off;
             off = off.saturating_add(step);
         }
-        unsafe {
-            (&*(ptr.add(self.user_len - 1) as *const AtomicU8)).fetch_or(0, Ordering::Relaxed)
-        };
+        if last > last_touched {
+            unsafe { (&*(ptr.add(last) as *const AtomicU8)).fetch_or(0, Ordering::Relaxed) };
+        }
     }
 
     /// Supplies virtual-memory access pattern advice (`madvise` on Unix). Returns `Ok(())` when
     /// an optional platform hint (`HugePage`, `NoHugePage`, `DontDump`) is not available on this OS.
+    ///
+    /// Note: on Linux, [`MemoryAdvice::DontNeed`] on a `MAP_PRIVATE` mapping discards private CoW
+    /// pages and reverts them to file/zero state rather than simply hinting eviction.
     pub fn advise(&self, advice: MemoryAdvice) -> io::Result<()> {
         if self.mapping_len == 0 {
             return Ok(());
@@ -219,22 +254,38 @@ impl MappedFile {
                 MemoryAdvice::DontNeed => Some(crate::sys::unix::MADV_DONTNEED),
                 #[cfg(all(
                     target_os = "linux",
-                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_arch = "xtensa"
+                    ))
                 ))]
                 MemoryAdvice::HugePage => Some(crate::sys::unix::MADV_HUGEPAGE),
                 #[cfg(all(
                     target_os = "linux",
-                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_arch = "xtensa"
+                    ))
                 ))]
                 MemoryAdvice::NoHugePage => Some(crate::sys::unix::MADV_NOHUGEPAGE),
                 #[cfg(all(
                     target_os = "linux",
-                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_arch = "xtensa"
+                    ))
                 ))]
                 MemoryAdvice::DontDump => Some(crate::sys::unix::MADV_DONTDUMP),
                 #[cfg(not(all(
                     target_os = "linux",
-                    not(any(target_arch = "mips", target_arch = "mips64", target_arch = "xtensa"))
+                    not(any(
+                        target_arch = "mips",
+                        target_arch = "mips64",
+                        target_arch = "xtensa"
+                    ))
                 )))]
                 MemoryAdvice::HugePage | MemoryAdvice::NoHugePage | MemoryAdvice::DontDump => None,
             };
@@ -378,15 +429,10 @@ impl MappedFile {
             ),
         };
 
+        let off = crate::sys::unix::OffT::try_from(aligned_offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "mmap offset overflow"))?;
         let raw = unsafe {
-            crate::sys::unix::mmap(
-                core::ptr::null_mut(),
-                mapping_len,
-                prot,
-                flags,
-                fd,
-                aligned_offset as i64,
-            )
+            crate::sys::unix::mmap(core::ptr::null_mut(), mapping_len, prot, flags, fd, off)
         };
         if raw == crate::sys::unix::MAP_FAILED || raw.is_null() {
             return Err(io::Error::last_os_error());
@@ -509,58 +555,35 @@ impl Drop for MappedFile {
         if self.mapping_len > 0 {
             unsafe {
                 let _ = crate::sys::windows::UnmapViewOfFile(
-                    self.mapping_ptr.as_ptr() as *const core::ffi::c_void,
+                    self.mapping_ptr.as_ptr() as *const core::ffi::c_void
                 );
             }
         }
     }
 }
 
-impl DirectBuffer for MappedFile {
+unsafe impl AtomicBuffer for MappedFile {
     #[inline]
     fn capacity(&self) -> usize {
         self.user_len
     }
 
     #[inline]
-    fn as_ptr(&self) -> *const u8 {
-        self.user_ptr.as_ptr()
-    }
-}
-
-impl MutableDirectBuffer for MappedFile {
-    #[inline]
-    fn as_mut_ptr(&mut self) -> *mut u8 {
-        assert!(!self.read_only, "cannot mutably access a ReadOnly MappedFile");
-        self.user_ptr.as_ptr()
-    }
-}
-
-impl AtomicBuffer for MappedFile {
-    #[inline]
     fn raw_ptr(&self) -> *mut u8 {
         self.user_ptr.as_ptr()
     }
 
     #[inline]
+    fn is_writable(&self) -> bool {
+        !self.read_only
+    }
+
+    #[inline]
     fn assert_writable(&self) {
-        assert!(!self.read_only, "cannot mutably access a ReadOnly MappedFile");
-    }
-}
-
-impl AsRef<[u8]> for MappedFile {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl Deref for MappedFile {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
+        assert!(
+            !self.read_only,
+            "cannot mutably access a ReadOnly MappedFile"
+        );
     }
 }
 
@@ -577,7 +600,7 @@ impl IoUtil {
     }
 
     /// Fills `[position .. position + length]` of `file` with `value` in 4096-byte blocks.
-    pub fn fill(file: &mut File, position: u64, mut length: usize, value: u8) -> io::Result<()> {
+    pub fn fill(file: &mut File, position: u64, mut length: u64, value: u8) -> io::Result<()> {
         let custom_block;
         let block: &[u8; BLOCK_SIZE] = if value == 0 {
             &ZERO_BLOCK
@@ -588,9 +611,9 @@ impl IoUtil {
 
         file.seek(SeekFrom::Start(position))?;
         while length > 0 {
-            let chunk = length.min(BLOCK_SIZE);
+            let chunk = length.min(BLOCK_SIZE as u64) as usize;
             file.write_all(&block[..chunk])?;
-            length -= chunk;
+            length -= chunk as u64;
         }
         Ok(())
     }
@@ -610,6 +633,7 @@ impl IoUtil {
                 if meta.file_type().is_dir() {
                     let entries = match fs::read_dir(path) {
                         Ok(entries) => entries,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
                         Err(e) => {
                             return if ignore_failures { Ok(()) } else { Err(e) };
                         }
@@ -629,7 +653,7 @@ impl IoUtil {
                         Err(e) => Err(e),
                     }
                 } else {
-                    match fs::remove_file(path) {
+                    match Self::remove_non_dir(path, &meta) {
                         Ok(()) => Ok(()),
                         Err(e) if ignore_failures || e.kind() == io::ErrorKind::NotFound => Ok(()),
                         Err(e) => Err(e),
@@ -639,9 +663,47 @@ impl IoUtil {
         }
     }
 
+    fn remove_non_dir(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if cfg!(windows) && meta.file_type().is_symlink() => {
+                fs::remove_dir(path).or(Err(e))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn delete_with_handler(path: &Path, error_handler: &dyn ErrorHandler) {
-        if let Err(err) = Self::delete(path, false) {
-            error_handler.on_error(&err);
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+            Err(e) => {
+                error_handler.on_error(&e);
+                return;
+            }
+            Ok(meta) => meta,
+        };
+        if meta.file_type().is_dir() {
+            match fs::read_dir(path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        match entry {
+                            Ok(ent) => Self::delete_with_handler(&ent.path(), error_handler),
+                            Err(e) => error_handler.on_error(&e),
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                Err(e) => error_handler.on_error(&e),
+            }
+            if let Err(e) = fs::remove_dir(path) {
+                if e.kind() != io::ErrorKind::NotFound {
+                    error_handler.on_error(&e);
+                }
+            }
+        } else if let Err(e) = Self::remove_non_dir(path, &meta) {
+            if e.kind() != io::ErrorKind::NotFound {
+                error_handler.on_error(&e);
+            }
         }
     }
 
@@ -650,12 +712,16 @@ impl IoUtil {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
             Ok(meta) => {
-                if meta.file_type().is_dir() {
-                    fs::remove_dir(path)?;
+                let res = if meta.file_type().is_dir() {
+                    fs::remove_dir(path)
                 } else {
-                    fs::remove_file(path)?;
+                    Self::remove_non_dir(path, &meta)
+                };
+                match res {
+                    Ok(()) => Ok(true),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                    Err(e) => Err(e),
                 }
-                Ok(true)
             }
         }
     }
@@ -671,18 +737,31 @@ impl IoUtil {
     }
 
     pub fn ensure_directory_exists(directory: &Path, label: &str) -> io::Result<()> {
-        if !directory.exists() {
-            fs::create_dir_all(directory).map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("could not create {label} directory {}: {e}", directory.display()),
-                )
-            })?;
-        } else if !directory.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!("{label} path {} exists and is not a directory", directory.display()),
-            ));
+        match fs::symlink_metadata(directory) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(directory).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!(
+                            "could not create {label} directory {}: {e}",
+                            directory.display()
+                        ),
+                    )
+                })?;
+            }
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.file_type().is_dir() => {
+                if !directory.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        format!(
+                            "{label} path {} exists and is not a directory",
+                            directory.display()
+                        ),
+                    ));
+                }
+            }
+            Ok(_) => {}
         }
         Ok(())
     }
@@ -695,18 +774,18 @@ impl IoUtil {
     where
         F: FnMut(&Path, &str),
     {
-        if directory.exists() {
-            Self::delete(directory, false)?;
-            callback(directory, label);
+        match fs::symlink_metadata(directory) {
+            Ok(_) => {
+                Self::delete(directory, false)?;
+                callback(directory, label);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         fs::create_dir_all(directory)
     }
 
-    pub fn create_empty_file(
-        file: &Path,
-        length: u64,
-        fill_with_zeros: bool,
-    ) -> io::Result<File> {
+    pub fn create_empty_file(file: &Path, length: u64, fill_with_zeros: bool) -> io::Result<File> {
         if let Some(parent) = file.parent() {
             if !parent.as_os_str().is_empty() {
                 Self::ensure_directory_exists(parent, "parent")?;
@@ -720,9 +799,35 @@ impl IoUtil {
             .open(file)?;
         f.set_len(length)?;
         if fill_with_zeros && length > 0 {
-            Self::fill(&mut f, 0, length as usize, 0)?;
+            Self::fill(&mut f, 0, length, 0)?;
         }
         Ok(f)
+    }
+
+    fn map_open_file(
+        f: &File,
+        mode: MapMode,
+        offset: usize,
+        length: usize,
+    ) -> io::Result<MappedFile> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            MappedFile::map_fd(f.as_raw_fd(), mode, offset, length)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            MappedFile::map_handle(f.as_raw_handle(), mode, offset, length)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (f, mode, offset, length);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "mmap is only supported on Unix and Windows",
+            ))
+        }
     }
 
     /// Creates a brand-new file (`create_new`), sizes it to `length`, maps it read/write, and
@@ -742,50 +847,40 @@ impl IoUtil {
             .write(true)
             .create_new(true)
             .open(file)?;
-        f.set_len(length as u64)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            let mapped = MappedFile::map_fd(f.as_raw_fd(), MapMode::ReadWrite, 0, length)?;
+        let res = (|| {
+            f.set_len(length as u64)?;
+            let mapped = Self::map_open_file(&f, MapMode::ReadWrite, 0, length)?;
             drop(f);
             if fill_with_zeros && length > 0 {
                 let mut pos = 0usize;
                 while pos < length {
                     mapped.put_u8_plain(pos, 0);
-                    pos += BLOCK_SIZE;
+                    pos = pos.saturating_add(BLOCK_SIZE);
                 }
             }
             Ok(mapped)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(file);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            let mapped = MappedFile::map_handle(f.as_raw_handle(), MapMode::ReadWrite, 0, length)?;
-            drop(f);
-            if fill_with_zeros && length > 0 {
-                let mut pos = 0usize;
-                while pos < length {
-                    mapped.put_u8_plain(pos, 0);
-                    pos += BLOCK_SIZE;
-                }
-            }
-            Ok(mapped)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = fill_with_zeros;
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "mmap is only supported on Unix and Windows",
-            ))
-        }
+        res
     }
 
     pub fn map_existing_file(file: &Path, mode: MapMode) -> io::Result<MappedFile> {
-        Self::check_file_exists(file)?;
-        let len = fs::metadata(file)?.len() as usize;
-        Self::map_existing_file_range(file, mode, 0, len)
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        if mode == MapMode::ReadWrite {
+            opts.write(true);
+        }
+        let f = opts.open(file)?;
+        let file_len = f.metadata()?.len();
+        let len = usize::try_from(file_len).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("file length {file_len} exceeds addressable usize range"),
+            )
+        })?;
+        Self::map_open_file(&f, mode, 0, len)
     }
 
     pub fn map_existing_file_range(
@@ -794,40 +889,31 @@ impl IoUtil {
         offset: usize,
         length: usize,
     ) -> io::Result<MappedFile> {
-        Self::check_file_exists(file)?;
+        let required_len = offset
+            .checked_add(length)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap length overflow"))?
+            as u64;
         let mut opts = OpenOptions::new();
         opts.read(true);
-        if mode != MapMode::ReadOnly {
+        if mode == MapMode::ReadWrite {
             opts.write(true);
         }
         let f = opts.open(file)?;
-        if mode == MapMode::ReadWrite {
-            let required_len = offset
-                .checked_add(length)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "mmap length overflow"))?
-                as u64;
-            if f.metadata()?.len() < required_len {
+        let file_len = f.metadata()?.len();
+        if file_len < required_len {
+            if mode == MapMode::ReadWrite {
                 f.set_len(required_len)?;
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "file {} length {file_len} < required mapping end {required_len}",
+                        file.display()
+                    ),
+                ));
             }
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::io::AsRawFd;
-            MappedFile::map_fd(f.as_raw_fd(), mode, offset, length)
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            MappedFile::map_handle(f.as_raw_handle(), mode, offset, length)
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            let _ = (f, offset, length);
-            Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "mmap is only supported on Unix and Windows",
-            ))
-        }
+        Self::map_open_file(&f, mode, offset, length)
     }
 
     pub fn check_file_exists(file: &Path) -> io::Result<()> {
@@ -841,14 +927,9 @@ impl IoUtil {
     }
 
     pub fn tmp_dir_name() -> String {
-        let mut dir: PathBuf = std::env::temp_dir();
-        let mut s = dir.to_string_lossy().into_owned();
+        let mut s = std::env::temp_dir().to_string_lossy().into_owned();
         if !s.ends_with(std::path::MAIN_SEPARATOR) {
-            dir.push("");
-            s = dir.to_string_lossy().into_owned();
-            if !s.ends_with(std::path::MAIN_SEPARATOR) {
-                s.push(std::path::MAIN_SEPARATOR);
-            }
+            s.push(std::path::MAIN_SEPARATOR);
         }
         s
     }

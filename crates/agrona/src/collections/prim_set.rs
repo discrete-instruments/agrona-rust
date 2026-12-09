@@ -1,10 +1,11 @@
-use alloc::alloc::{alloc_zeroed, Layout};
-use alloc::{boxed::Box, format, string::ToString};
+use alloc::alloc::Layout;
+use alloc::{boxed::Box, format, string::ToString, vec};
 use core::fmt;
+use core::iter::FusedIterator;
 
 use crate::bit_util::BitUtil;
 use crate::collections::hashing::DEFAULT_LOAD_FACTOR;
-use crate::collections::{validate_load_factor, PrimitiveInt};
+use crate::collections::{table_capacity_for, validate_load_factor, PrimitiveInt};
 use crate::error::AgronaError;
 
 /// Open-addressing hash set for primitive integers (`IntHashSet` / `LongHashSet`).
@@ -35,22 +36,16 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
         let cap = BitUtil::find_next_positive_power_of_two_usize(
             initial_capacity.max(Self::DEFAULT_INITIAL_CAPACITY),
         )
+        .filter(|&c| Layout::array::<T>(c).is_ok())
         .ok_or_else(|| AgronaError::InvalidArgument("initial_capacity overflow".to_string()))?;
 
         Ok(Self {
-            values: Self::alloc_zero_slice(cap),
+            values: vec![T::ZERO; cap].into_boxed_slice(),
             load_factor,
-            resize_threshold: (cap as f32 * load_factor) as usize,
+            resize_threshold: ((cap as f32 * load_factor) as usize).max(1),
             size_of_array_values: 0,
             contains_missing_value: false,
         })
-    }
-
-    fn alloc_zero_slice(capacity: usize) -> Box<[T]> {
-        let layout = Layout::array::<T>(capacity).expect("set layout overflow");
-        let ptr = unsafe { alloc_zeroed(layout) as *mut T };
-        assert!(!ptr.is_null(), "OOM allocating PrimitiveHashSet");
-        unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, capacity)) }
     }
 
     #[inline]
@@ -183,14 +178,9 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size_of_array_values.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
-            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
-                ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
-            )
-            .expect("capacity overflow");
-            while ((new_cap as f32 * self.load_factor) as usize) < needed {
-                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-            }
+            let new_cap =
+                table_capacity_for(needed, self.load_factor, Self::DEFAULT_INITIAL_CAPACITY)
+                    .expect("capacity overflow");
             if new_cap > self.values.len() {
                 self.rehash(new_cap);
             }
@@ -198,14 +188,12 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = crate::collections::ceil_nonneg_usize((self.size_of_array_values as f64) / (self.load_factor as f64));
-        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
-            ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
+        let new_cap = table_capacity_for(
+            self.size_of_array_values,
+            self.load_factor,
+            Self::DEFAULT_INITIAL_CAPACITY,
         )
         .expect("capacity overflow");
-        while ((new_cap as f32 * self.load_factor) as usize) < self.size_of_array_values {
-            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-        }
         if new_cap < self.values.len() {
             self.rehash(new_cap);
         }
@@ -219,19 +207,30 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
     }
 
     fn rehash(&mut self, new_capacity: usize) {
-        let mut new_values = Self::alloc_zero_slice(new_capacity);
-        let mask = new_capacity - 1;
-        for &v in self.values.iter() {
-            if v != T::ZERO {
-                let mut dst = v.hash_masked(mask);
-                while new_values[dst] != T::ZERO {
-                    dst = (dst + 1) & mask;
+        assert!(
+            Layout::array::<T>(new_capacity).is_ok(),
+            "capacity layout overflow"
+        );
+        let mut new_values = vec![T::ZERO; new_capacity].into_boxed_slice();
+        if self.size_of_array_values > 0 {
+            let mask = new_capacity - 1;
+            let mut remaining = self.size_of_array_values;
+            for &v in self.values.iter() {
+                if v != T::ZERO {
+                    let mut dst = v.hash_masked(mask);
+                    while unsafe { *new_values.get_unchecked(dst) } != T::ZERO {
+                        dst = (dst + 1) & mask;
+                    }
+                    unsafe { *new_values.get_unchecked_mut(dst) = v };
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
-                new_values[dst] = v;
             }
         }
         self.values = new_values;
-        self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
+        self.resize_threshold = ((new_capacity as f32 * self.load_factor) as usize).max(1);
     }
 
     pub fn add_all(&mut self, other: &Self) -> bool {
@@ -243,13 +242,22 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
     }
 
     pub fn contains_all(&self, other: &Self) -> bool {
+        if other.len() > self.len() {
+            return false;
+        }
         other.iter().all(|v| self.contains(v))
     }
 
     pub fn remove_all(&mut self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
         let mut changed = false;
         for v in other.iter() {
             changed |= self.remove(v);
+            if self.is_empty() {
+                break;
+            }
         }
         changed
     }
@@ -270,15 +278,22 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
             .iter()
             .position(|&v| v == T::ZERO)
             .expect("open-addressing set always has an empty slot");
+        let mut remaining = self.size_of_array_values;
         for step in (1..len).rev() {
+            if remaining == 0 {
+                break;
+            }
             let idx = (stop + step) & mask;
             // SAFETY: `idx` is masked to `values.len() - 1`.
             let v = unsafe { *self.values.get_unchecked(idx) };
-            if v != T::ZERO && !predicate(v) {
-                unsafe { *self.values.get_unchecked_mut(idx) = T::ZERO };
-                self.size_of_array_values -= 1;
-                self.compact_chain(idx);
-                changed = true;
+            if v != T::ZERO {
+                remaining -= 1;
+                if !predicate(v) {
+                    unsafe { *self.values.get_unchecked_mut(idx) = T::ZERO };
+                    self.size_of_array_values -= 1;
+                    self.compact_chain(idx);
+                    changed = true;
+                }
             }
         }
         changed
@@ -345,18 +360,20 @@ impl<T: PrimitiveInt> PrimitiveHashSet<T> {
         if dst.len() > len {
             dst[len] = None;
         }
-        len
+        len.min(dst.len())
     }
 
     #[inline]
     pub fn for_each<F: FnMut(T)>(&self, mut consumer: F) {
+        if self.size_of_array_values > 0 {
+            for &v in self.values.iter() {
+                if v != T::ZERO {
+                    consumer(v);
+                }
+            }
+        }
         if self.contains_missing_value {
             consumer(T::ZERO);
-        }
-        for &v in self.values.iter() {
-            if v != T::ZERO {
-                consumer(v);
-            }
         }
     }
 
@@ -380,7 +397,9 @@ impl<T: PrimitiveInt> Default for PrimitiveHashSet<T> {
 
 impl<T: PrimitiveInt> PartialEq for PrimitiveHashSet<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.len() == other.len() && self.contains_all(other)
+        self.contains_missing_value == other.contains_missing_value
+            && self.len() == other.len()
+            && self.contains_all(other)
     }
 }
 
@@ -429,15 +448,15 @@ impl<T: PrimitiveInt> Iterator for PrimHashSetIter<'_, T> {
 }
 
 impl<T: PrimitiveInt> ExactSizeIterator for PrimHashSetIter<'_, T> {}
+impl<T: PrimitiveInt> FusedIterator for PrimHashSetIter<'_, T> {}
 
 impl<T: PrimitiveInt> FromIterator<T> for PrimitiveHashSet<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut set = Self::new();
-        if lower > 0 {
-            set.reserve(lower);
-        }
+        let cap = table_capacity_for(lower, DEFAULT_LOAD_FACTOR, Self::DEFAULT_INITIAL_CAPACITY)
+            .expect("capacity overflow");
+        let mut set = Self::with_capacity(cap, DEFAULT_LOAD_FACTOR).expect("valid set config");
         for item in iter {
             set.add(item);
         }

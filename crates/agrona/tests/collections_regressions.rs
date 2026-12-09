@@ -6,17 +6,17 @@ use std::sync::Arc;
 
 use agrona::collections::{
     ArrayListUtil, ArrayUtil, BiInt2NullableObjectMap, BiInt2ObjectMap, CollectionUtil, Hashing,
-    Int2IntCounterMap, Int2IntHashMap, Int2LongHashMap, Int2NullableObjectHashMap,
-    Int2ObjectCache, Int2ObjectHashMap, IntArrayList, IntArrayQueue, IntHashSet, IntLruCache,
-    Long2IntHashMap, Long2LongCounterMap, Long2LongHashMap, Long2NullableObjectHashMap,
-    Long2ObjectCache, LongArrayList, LongArrayQueue, LongHashSet, LongLruCache, MutableBoolean,
-    MutableInteger, MutableLong, MutableReference, Object2IntCounterMap, Object2IntHashMap,
-    Object2LongCounterMap, Object2LongHashMap, Object2NullableObjectHashMap, Object2ObjectEntry,
-    Object2ObjectHashMap, ObjectHashSet, Prim2ObjectEntry,
+    Int2IntCounterMap, Int2IntHashMap, Int2LongHashMap, Int2NullableObjectHashMap, Int2ObjectCache,
+    Int2ObjectHashMap, IntArrayList, IntArrayQueue, IntHashSet, IntLruCache, Long2IntHashMap,
+    Long2LongCounterMap, Long2LongHashMap, Long2NullableObjectHashMap, Long2ObjectCache,
+    LongArrayList, LongArrayQueue, LongHashSet, LongLruCache, MutableBoolean, MutableInteger,
+    MutableLong, MutableReference, Object2IntCounterMap, Object2IntHashMap, Object2LongCounterMap,
+    Object2LongHashMap, Object2NullableObjectHashMap, Object2ObjectEntry, Object2ObjectHashMap,
+    ObjectHashSet, Prim2ObjectEntry,
 };
 use agrona::concurrent::queues::{
-    ManyToManyConcurrentArrayQueue, ManyToOneConcurrentArrayQueue,
-    ManyToOneConcurrentLinkedQueue, OneToOneConcurrentArrayQueue,
+    ManyToManyConcurrentArrayQueue, ManyToOneConcurrentArrayQueue, ManyToOneConcurrentLinkedQueue,
+    OneToOneConcurrentArrayQueue,
 };
 use agrona::concurrent::CachePadded;
 
@@ -385,7 +385,11 @@ fn test_drop_counts_across_maybe_uninit_collections_and_queues() {
         assert!(resized.load(Ordering::Relaxed) > 0);
         s.retain(|t| t.id % 3 == 0);
     }
-    assert_eq!(live.load(Ordering::Relaxed), 0, "Object2Object/ObjectHashSet leaked");
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "Object2Object/ObjectHashSet leaked"
+    );
 
     // 4. Int2ObjectCache & IntLruCache
     {
@@ -407,11 +411,8 @@ fn test_drop_counts_across_maybe_uninit_collections_and_queues() {
         let mut closed = 0usize;
         {
             let live_c = Arc::clone(&live);
-            let mut lru = IntLruCache::new(
-                4,
-                move |k| Some(Tracked::new(k, &live_c)),
-                |_| closed += 1,
-            );
+            let mut lru =
+                IntLruCache::new(4, move |k| Some(Tracked::new(k, &live_c)), |_| closed += 1);
             for i in 0..10 {
                 let _ = lru.lookup(i);
             }
@@ -458,7 +459,8 @@ fn test_caches_fifo_and_lru_semantics() {
     {
         let ev_c = Rc::clone(&evicted);
         // num_sets = 1, set_size = 2 -> all keys land in set 0.
-        let mut cache = Int2ObjectCache::new(1, 2, move |v: i32| ev_c.borrow_mut().push(v)).unwrap();
+        let mut cache =
+            Int2ObjectCache::new(1, 2, move |v: i32| ev_c.borrow_mut().push(v)).unwrap();
         cache.put(1, 100);
         cache.put(2, 200); // set = [2->200, 1->100]
         assert_eq!(cache.get(1), Some(&100)); // FIFO: must NOT promote key 1!
@@ -535,7 +537,9 @@ fn test_entry_apis_single_probe_compute_retain_and_cache_padded_alignment() {
 
         // Vacant resize during entry insert
         for i in 2..30 {
-            let v = p2o.entry(i).or_insert_with_key(|k| Tracked::new(k * 10, &live));
+            let v = p2o
+                .entry(i)
+                .or_insert_with_key(|k| Tracked::new(k * 10, &live));
             assert_eq!(v.id, i * 10);
         }
         assert_eq!(p2o.len(), 29);
@@ -594,7 +598,11 @@ fn test_entry_apis_single_probe_compute_retain_and_cache_padded_alignment() {
         o2o.retain(|k, v| k.id % 2 == 0 && v.id >= 110);
         assert!(o2o.iter().all(|(k, v)| k.id % 2 == 0 && v.id >= 110));
     }
-    assert_eq!(live.load(Ordering::Relaxed), 0, "Entry/retain leaked Tracked objects");
+    assert_eq!(
+        live.load(Ordering::Relaxed),
+        0,
+        "Entry/retain leaked Tracked objects"
+    );
 }
 
 #[test]
@@ -666,8 +674,16 @@ fn test_phase5_compact_panic_drop_lru_and_into_iter() {
     let mut map_p = Object2ObjectHashMap::with_capacity(8, 0.65).unwrap();
     for id in 0..4 {
         map_p.put(
-            PanicDrop { id, panic_on: -1, drops: Arc::clone(&drops) },
-            PanicDrop { id, panic_on: 1, drops: Arc::clone(&drops) },
+            PanicDrop {
+                id,
+                panic_on: -1,
+                drops: Arc::clone(&drops),
+            },
+            PanicDrop {
+                id,
+                panic_on: 1,
+                drops: Arc::clone(&drops),
+            },
         );
     }
     let res = catch_unwind(AssertUnwindSafe(|| {
@@ -682,7 +698,8 @@ fn test_phase5_compact_panic_drop_lru_and_into_iter() {
     assert!(IntLruCache::try_new(0, Some, |_| {}).is_err());
     let evicted = Rc::new(RefCell::new(Vec::new()));
     let ev1 = Rc::clone(&evicted);
-    let mut lru1 = IntLruCache::try_new(1, |k| Some(k * 10), move |v| ev1.borrow_mut().push(v)).unwrap();
+    let mut lru1 =
+        IntLruCache::try_new(1, |k| Some(k * 10), move |v| ev1.borrow_mut().push(v)).unwrap();
     assert_eq!(lru1.lookup(1), Some(&10));
     assert_eq!(lru1.lookup(1), Some(&10));
     assert_eq!(lru1.lookup(2), Some(&20));
@@ -690,7 +707,8 @@ fn test_phase5_compact_panic_drop_lru_and_into_iter() {
 
     let ev2 = Rc::clone(&evicted);
     ev2.borrow_mut().clear();
-    let mut lru3 = IntLruCache::try_new(3, |k| Some(k * 10), move |v| ev2.borrow_mut().push(v)).unwrap();
+    let mut lru3 =
+        IntLruCache::try_new(3, |k| Some(k * 10), move |v| ev2.borrow_mut().push(v)).unwrap();
     assert_eq!(lru3.lookup(1), Some(&10));
     assert_eq!(lru3.lookup(2), Some(&20));
     assert_eq!(lru3.lookup(3), Some(&30));

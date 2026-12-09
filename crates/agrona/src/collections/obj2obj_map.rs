@@ -1,7 +1,9 @@
-use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec};
+use core::alloc::Layout;
 use core::borrow::Borrow;
 use core::fmt;
 use core::hash::Hash;
+use core::iter::FusedIterator;
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
 use core::ops::Index;
@@ -9,7 +11,7 @@ use core::ops::Index;
 use crate::bit_util::BitUtil;
 use crate::collections::bitset::{BitSet, BitSetOnesIter};
 use crate::collections::hashing::{Hashing, DEFAULT_LOAD_FACTOR};
-use crate::collections::validate_load_factor;
+use crate::collections::{alloc_uninit_slice, table_capacity_for, validate_load_factor};
 use crate::error::AgronaError;
 
 /// Open-addressing hash map from owned `K` keys to inline `V` values with 1-byte H2 metadata tags,
@@ -39,22 +41,25 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
             initial_capacity.max(Self::MIN_CAPACITY),
         )
         .ok_or_else(|| AgronaError::InvalidArgument("initial_capacity overflow".to_string()))?;
+        Self::validate_layouts(cap)?;
 
         Ok(Self {
             occupied: BitSet::new(cap),
             ctrl: vec![0u8; cap].into_boxed_slice(),
-            keys: Self::alloc_uninit(cap),
-            values: Self::alloc_uninit(cap),
+            keys: alloc_uninit_slice(cap),
+            values: alloc_uninit_slice(cap),
             load_factor,
-            resize_threshold: (cap as f32 * load_factor) as usize,
+            resize_threshold: ((cap as f32 * load_factor) as usize).max(1),
             size: 0,
         })
     }
 
-    fn alloc_uninit<T>(cap: usize) -> Box<[MaybeUninit<T>]> {
-        let mut v = Vec::with_capacity(cap);
-        unsafe { v.set_len(cap) };
-        v.into_boxed_slice()
+    fn validate_layouts(cap: usize) -> Result<(), AgronaError> {
+        Layout::array::<u8>(cap)
+            .and_then(|_| Layout::array::<MaybeUninit<K>>(cap))
+            .and_then(|_| Layout::array::<MaybeUninit<V>>(cap))
+            .map_err(|_| AgronaError::InvalidArgument("capacity layout overflow".to_string()))?;
+        Ok(())
     }
 
     #[inline]
@@ -78,24 +83,73 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
     }
 
     #[inline]
-    fn find_slot_tagged<Q>(&self, key: &Q) -> (usize, bool, u8)
+    fn find_slot_tagged_hash<Q>(&self, key: &Q) -> (usize, bool, u8, u64)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let mask = self.mask();
-        let (mut index, tag) = Hashing::hash_object_slot_and_tag(key, mask);
+        let hash = Hashing::hash_object_u64(key);
+        let (mut index, tag) = Hashing::slot_and_tag_from_u64(hash, mask);
         loop {
             // SAFETY: `index` is masked to `ctrl.len() - 1 == keys.len() - 1`.
             let c = unsafe { *self.ctrl.get_unchecked(index) };
             if c == 0 {
-                return (index, false, tag);
+                return (index, false, tag, hash);
             }
-            if c == tag && unsafe { self.keys.get_unchecked(index).assume_init_ref() }.borrow() == key {
-                return (index, true, tag);
+            if c == tag
+                && unsafe { self.keys.get_unchecked(index).assume_init_ref() }.borrow() == key
+            {
+                return (index, true, tag, hash);
             }
             index = (index + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn find_slot_tagged<Q>(&self, key: &Q) -> (usize, bool, u8)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (idx, found, tag, _) = self.find_slot_tagged_hash(key);
+        (idx, found, tag)
+    }
+
+    #[inline]
+    fn insert_vacant(&mut self, mut idx: usize, mut tag: u8, hash: u64, key: K, value: V) -> usize {
+        if self.size + 1 > self.resize_threshold {
+            self.increase_capacity();
+            let mask = self.mask();
+            let (mut dst, new_tag) = Hashing::slot_and_tag_from_u64(hash, mask);
+            while unsafe { *self.ctrl.get_unchecked(dst) } != 0 {
+                dst = (dst + 1) & mask;
+            }
+            idx = dst;
+            tag = new_tag;
+        }
+        unsafe {
+            *self.ctrl.get_unchecked_mut(idx) = tag;
+            self.keys.get_unchecked_mut(idx).write(key);
+            self.values.get_unchecked_mut(idx).write(value);
+            self.occupied.set_unchecked(idx);
+        }
+        self.size += 1;
+        idx
+    }
+
+    #[inline]
+    fn remove_at(&mut self, idx: usize) -> (K, V) {
+        let (k, v) = unsafe {
+            let k = self.keys.get_unchecked(idx).assume_init_read();
+            let v = self.values.get_unchecked(idx).assume_init_read();
+            *self.ctrl.get_unchecked_mut(idx) = 0;
+            self.occupied.clear_unchecked(idx);
+            (k, v)
+        };
+        self.size -= 1;
+        self.compact_chain(idx);
+        (k, v)
     }
 
     #[inline]
@@ -137,7 +191,7 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
 
     #[inline]
     pub fn entry(&mut self, key: K) -> Object2ObjectEntry<'_, K, V> {
-        let (idx, found, tag) = self.find_slot_tagged(&key);
+        let (idx, found, tag, hash) = self.find_slot_tagged_hash(&key);
         if found {
             drop(key);
             Object2ObjectEntry::Occupied(Object2ObjectOccupiedEntry {
@@ -149,6 +203,7 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
                 map: self,
                 index: idx,
                 tag,
+                hash,
                 key,
             })
         }
@@ -156,45 +211,19 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
 
     #[inline]
     pub fn put(&mut self, key: K, value: V) -> Option<V> {
-        let (mut idx, found, mut tag) = self.find_slot_tagged(&key);
+        let (idx, found, tag, hash) = self.find_slot_tagged_hash(&key);
         if found {
             let old = unsafe { self.values.get_unchecked(idx).assume_init_read() };
             unsafe { self.values.get_unchecked_mut(idx).write(value) };
             Some(old)
         } else {
-            if self.size + 1 > self.resize_threshold {
-                self.increase_capacity();
-                (idx, _, tag) = self.find_slot_tagged(&key);
-            }
-            unsafe {
-                *self.ctrl.get_unchecked_mut(idx) = tag;
-                self.keys.get_unchecked_mut(idx).write(key);
-                self.values.get_unchecked_mut(idx).write(value);
-                self.occupied.set_unchecked(idx);
-            }
-            self.size += 1;
+            self.insert_vacant(idx, tag, hash, key, value);
             None
         }
     }
 
     pub fn compute_if_absent<F: FnOnce(&K) -> V>(&mut self, key: K, mapping_fn: F) -> &mut V {
-        let (mut idx, found, mut tag) = self.find_slot_tagged(&key);
-        if found {
-            return unsafe { self.values.get_unchecked_mut(idx).assume_init_mut() };
-        }
-        let val = mapping_fn(&key);
-        if self.size + 1 > self.resize_threshold {
-            self.increase_capacity();
-            (idx, _, tag) = self.find_slot_tagged(&key);
-        }
-        unsafe {
-            *self.ctrl.get_unchecked_mut(idx) = tag;
-            self.keys.get_unchecked_mut(idx).write(key);
-            self.values.get_unchecked_mut(idx).write(val);
-            self.occupied.set_unchecked(idx);
-        }
-        self.size += 1;
-        unsafe { self.values.get_unchecked_mut(idx).assume_init_mut() }
+        self.entry(key).or_insert_with_key(mapping_fn)
     }
 
     #[inline]
@@ -207,15 +236,7 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
         if !found {
             return None;
         }
-        let (k, old) = unsafe {
-            let k = self.keys.get_unchecked(idx).assume_init_read();
-            let v = self.values.get_unchecked(idx).assume_init_read();
-            *self.ctrl.get_unchecked_mut(idx) = 0;
-            self.occupied.clear_unchecked(idx);
-            (k, v)
-        };
-        self.size -= 1;
-        self.compact_chain(idx);
+        let (k, old) = self.remove_at(idx);
         drop(k);
         Some(old)
     }
@@ -238,9 +259,11 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
         let stop = (0..len)
             .find(|&i| !self.occupied.get(i))
             .expect("open-addressing table always has an empty slot");
+        let mut remaining = self.size;
         for step in (1..len).rev() {
             let idx = (stop + step) & mask;
             if unsafe { self.occupied.get_unchecked(idx) } {
+                remaining -= 1;
                 let keep = unsafe {
                     predicate(
                         self.keys.get_unchecked(idx).assume_init_ref(),
@@ -248,17 +271,12 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
                     )
                 };
                 if !keep {
-                    let (k, v) = unsafe {
-                        let k = self.keys.get_unchecked(idx).assume_init_read();
-                        let v = self.values.get_unchecked(idx).assume_init_read();
-                        *self.ctrl.get_unchecked_mut(idx) = 0;
-                        self.occupied.clear_unchecked(idx);
-                        (k, v)
-                    };
-                    self.size -= 1;
-                    self.compact_chain(idx);
+                    let (k, v) = self.remove_at(idx);
                     drop(k);
                     drop(v);
+                }
+                if remaining == 0 {
+                    break;
                 }
             }
         }
@@ -298,6 +316,12 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
         if self.size == 0 {
             return;
         }
+        if !core::mem::needs_drop::<K>() && !core::mem::needs_drop::<V>() {
+            self.ctrl.fill(0);
+            self.occupied.clear_all();
+            self.size = 0;
+            return;
+        }
         let mut cursor = 0usize;
         while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
             unsafe { *self.ctrl.get_unchecked_mut(idx) = 0 };
@@ -312,14 +336,8 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
-            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
-                ideal.max(Self::MIN_CAPACITY),
-            )
-            .expect("capacity overflow");
-            while ((new_cap as f32 * self.load_factor) as usize) < needed {
-                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-            }
+            let new_cap = table_capacity_for(needed, self.load_factor, Self::MIN_CAPACITY)
+                .expect("capacity overflow");
             if new_cap > self.keys.len() {
                 self.rehash(new_cap);
             }
@@ -327,12 +345,8 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = crate::collections::ceil_nonneg_usize((self.size as f64) / (self.load_factor as f64));
-        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
+        let new_cap = table_capacity_for(self.size, self.load_factor, Self::MIN_CAPACITY)
             .expect("capacity overflow");
-        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
-            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-        }
         if new_cap < self.keys.len() {
             self.rehash(new_cap);
         }
@@ -346,41 +360,61 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
     }
 
     fn rehash(&mut self, new_capacity: usize) {
-        struct RehashGuard<K, V> {
+        Self::validate_layouts(new_capacity).expect("capacity layout overflow");
+        struct RehashGuard<'a, K: Eq + Hash, V> {
+            map: &'a mut Object2ObjectHashMap<K, V>,
             occupied: BitSet,
             ctrl: Box<[u8]>,
             keys: Box<[MaybeUninit<K>]>,
             values: Box<[MaybeUninit<V>]>,
+            done: bool,
         }
-        impl<K, V> Drop for RehashGuard<K, V> {
+        impl<K: Eq + Hash, V> Drop for RehashGuard<'_, K, V> {
             fn drop(&mut self) {
-                let mut cursor = 0usize;
-                while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
-                    unsafe {
-                        let k = self.keys.get_unchecked(idx).assume_init_read();
-                        let v = self.values.get_unchecked(idx).assume_init_read();
-                        drop(k);
-                        drop(v);
+                if self.done {
+                    return;
+                }
+                if core::mem::needs_drop::<K>() || core::mem::needs_drop::<V>() {
+                    let mut cursor = 0usize;
+                    while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
+                        unsafe {
+                            let k = self.keys.get_unchecked(idx).assume_init_read();
+                            let v = self.values.get_unchecked(idx).assume_init_read();
+                            drop(k);
+                            drop(v);
+                        }
                     }
+                    self.map.clear();
+                } else {
+                    self.map.ctrl.fill(0);
+                    self.map.occupied.clear_all();
+                    self.map.size = 0;
                 }
             }
         }
 
-        let mut guard = RehashGuard::<K, V> {
-            occupied: BitSet::new(new_capacity),
-            ctrl: vec![0u8; new_capacity].into_boxed_slice(),
-            keys: Self::alloc_uninit(new_capacity),
-            values: Self::alloc_uninit(new_capacity),
-        };
+        let occupied = BitSet::new(new_capacity);
+        let ctrl = vec![0u8; new_capacity].into_boxed_slice();
+        let keys = alloc_uninit_slice(new_capacity);
+        let values = alloc_uninit_slice(new_capacity);
         let mask = new_capacity - 1;
         let total_size = self.size;
         let mut cursor = 0usize;
 
-        while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
-            unsafe { *self.ctrl.get_unchecked_mut(idx) = 0 };
-            self.size -= 1;
-            let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
-            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+        let mut guard = RehashGuard::<K, V> {
+            map: self,
+            occupied,
+            ctrl,
+            keys,
+            values,
+            done: false,
+        };
+
+        while let Some(idx) = guard.map.occupied.take_next_one(&mut cursor) {
+            unsafe { *guard.map.ctrl.get_unchecked_mut(idx) = 0 };
+            guard.map.size -= 1;
+            let k = unsafe { guard.map.keys.get_unchecked(idx).assume_init_read() };
+            let v = unsafe { guard.map.values.get_unchecked(idx).assume_init_read() };
             let (mut dst, tag) = Hashing::hash_object_slot_and_tag(&k, mask);
             while guard.ctrl[dst] != 0 {
                 dst = (dst + 1) & mask;
@@ -391,12 +425,14 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
             guard.occupied.set(dst);
         }
 
-        self.occupied = core::mem::replace(&mut guard.occupied, BitSet::new(0));
-        self.ctrl = core::mem::replace(&mut guard.ctrl, Box::new([]));
-        self.keys = core::mem::replace(&mut guard.keys, Box::new([]));
-        self.values = core::mem::replace(&mut guard.values, Box::new([]));
-        self.size = total_size;
-        self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
+        guard.map.occupied = core::mem::replace(&mut guard.occupied, BitSet::new(0));
+        guard.map.ctrl = core::mem::replace(&mut guard.ctrl, Box::new([]));
+        guard.map.keys = core::mem::replace(&mut guard.keys, Box::new([]));
+        guard.map.values = core::mem::replace(&mut guard.values, Box::new([]));
+        guard.map.size = total_size;
+        guard.map.resize_threshold =
+            ((new_capacity as f32 * guard.map.load_factor) as usize).max(1);
+        guard.done = true;
     }
 
     #[inline]
@@ -421,17 +457,17 @@ impl<K: Eq + Hash, V> Object2ObjectHashMap<K, V> {
     }
 
     #[inline]
-    pub fn keys(&self) -> impl Iterator<Item = &K> + '_ {
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &K> + '_ {
         self.iter().map(|(k, _)| k)
     }
 
     #[inline]
-    pub fn values(&self) -> impl Iterator<Item = &V> + '_ {
+    pub fn values(&self) -> impl ExactSizeIterator<Item = &V> + '_ {
         self.iter().map(|(_, v)| v)
     }
 
     #[inline]
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> + '_ {
+    pub fn values_mut(&mut self) -> impl ExactSizeIterator<Item = &mut V> + '_ {
         self.iter_mut().map(|(_, v)| v)
     }
 }
@@ -444,7 +480,9 @@ impl<K: Eq + Hash, V> Default for Object2ObjectHashMap<K, V> {
 
 impl<K: Eq + Hash, V> Drop for Object2ObjectHashMap<K, V> {
     fn drop(&mut self) {
-        self.clear();
+        if core::mem::needs_drop::<K>() || core::mem::needs_drop::<V>() {
+            self.clear();
+        }
     }
 }
 
@@ -460,6 +498,9 @@ impl<K: Eq + Hash + Clone, V: Clone> Clone for Object2ObjectHashMap<K, V> {
             cloned.values[idx].write(v);
             cloned.occupied.set(idx);
             cloned.size += 1;
+            if cloned.size == self.size {
+                break;
+            }
         }
         cloned
     }
@@ -501,10 +542,9 @@ impl<'a, K: Eq + Hash, V> Iterator for Object2ObjectIter<'a, K, V> {
     fn next(&mut self) -> Option<Self::Item> {
         let idx = self.ones.next()?;
         self.remaining -= 1;
-        Some((
-            unsafe { self.keys[idx].assume_init_ref() },
-            unsafe { self.values[idx].assume_init_ref() },
-        ))
+        Some((unsafe { self.keys[idx].assume_init_ref() }, unsafe {
+            self.values[idx].assume_init_ref()
+        }))
     }
 
     #[inline]
@@ -514,6 +554,7 @@ impl<'a, K: Eq + Hash, V> Iterator for Object2ObjectIter<'a, K, V> {
 }
 
 impl<K: Eq + Hash, V> ExactSizeIterator for Object2ObjectIter<'_, K, V> {}
+impl<K: Eq + Hash, V> FusedIterator for Object2ObjectIter<'_, K, V> {}
 
 pub struct Object2ObjectIterMut<'a, K: Eq + Hash, V> {
     ones: BitSetOnesIter<'a>,
@@ -522,6 +563,10 @@ pub struct Object2ObjectIterMut<'a, K: Eq + Hash, V> {
     remaining: usize,
     _marker: PhantomData<&'a mut V>,
 }
+
+// SAFETY: `keys` shares `&K` (`K: Sync`) and `values_ptr` yields disjoint `&mut V` per iteration.
+unsafe impl<K: Eq + Hash + Sync, V: Send> Send for Object2ObjectIterMut<'_, K, V> {}
+unsafe impl<K: Eq + Hash + Sync, V: Sync> Sync for Object2ObjectIterMut<'_, K, V> {}
 
 impl<'a, K: Eq + Hash, V> Iterator for Object2ObjectIterMut<'a, K, V> {
     type Item = (&'a K, &'a mut V);
@@ -544,6 +589,7 @@ impl<'a, K: Eq + Hash, V> Iterator for Object2ObjectIterMut<'a, K, V> {
 }
 
 impl<K: Eq + Hash, V> ExactSizeIterator for Object2ObjectIterMut<'_, K, V> {}
+impl<K: Eq + Hash, V> FusedIterator for Object2ObjectIterMut<'_, K, V> {}
 
 impl<K, Q, V> Index<&Q> for Object2ObjectHashMap<K, V>
 where
@@ -562,10 +608,9 @@ impl<K: Eq + Hash, V> FromIterator<(K, V)> for Object2ObjectHashMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut map = Self::new();
-        if lower > 0 {
-            map.reserve(lower);
-        }
+        let cap = table_capacity_for(lower, DEFAULT_LOAD_FACTOR, Self::MIN_CAPACITY)
+            .expect("capacity overflow");
+        let mut map = Self::with_capacity(cap, DEFAULT_LOAD_FACTOR).expect("valid map config");
         for (k, v) in iter {
             map.put(k, v);
         }
@@ -633,15 +678,18 @@ impl<K: Eq + Hash, V> Iterator for Object2ObjectIntoIter<K, V> {
 }
 
 impl<K: Eq + Hash, V> ExactSizeIterator for Object2ObjectIntoIter<K, V> {}
+impl<K: Eq + Hash, V> FusedIterator for Object2ObjectIntoIter<K, V> {}
 
 impl<K: Eq + Hash, V> Drop for Object2ObjectIntoIter<K, V> {
     fn drop(&mut self) {
-        while let Some(idx) = self.occupied.take_next_one(&mut self.word_cursor) {
-            self.remaining -= 1;
-            let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
-            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
-            drop(k);
-            drop(v);
+        if core::mem::needs_drop::<K>() || core::mem::needs_drop::<V>() {
+            while let Some(idx) = self.occupied.take_next_one(&mut self.word_cursor) {
+                self.remaining -= 1;
+                let k = unsafe { self.keys.get_unchecked(idx).assume_init_read() };
+                let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+                drop(k);
+                drop(v);
+            }
         }
     }
 }
@@ -684,6 +732,7 @@ pub struct Object2ObjectVacantEntry<'a, K: Eq + Hash, V> {
     map: &'a mut Object2ObjectHashMap<K, V>,
     index: usize,
     tag: u8,
+    hash: u64,
     key: K,
 }
 
@@ -756,12 +805,22 @@ impl<'a, K: Eq + Hash, V> Object2ObjectOccupiedEntry<'a, K, V> {
 
     #[inline]
     pub fn get_mut(&mut self) -> &mut V {
-        unsafe { self.map.values.get_unchecked_mut(self.index).assume_init_mut() }
+        unsafe {
+            self.map
+                .values
+                .get_unchecked_mut(self.index)
+                .assume_init_mut()
+        }
     }
 
     #[inline]
     pub fn into_mut(self) -> &'a mut V {
-        unsafe { self.map.values.get_unchecked_mut(self.index).assume_init_mut() }
+        unsafe {
+            self.map
+                .values
+                .get_unchecked_mut(self.index)
+                .assume_init_mut()
+        }
     }
 
     #[inline]
@@ -773,31 +832,12 @@ impl<'a, K: Eq + Hash, V> Object2ObjectOccupiedEntry<'a, K, V> {
 
     #[inline]
     pub fn remove(self) -> V {
-        let (k, old) = unsafe {
-            let k = self.map.keys.get_unchecked(self.index).assume_init_read();
-            let v = self.map.values.get_unchecked(self.index).assume_init_read();
-            *self.map.ctrl.get_unchecked_mut(self.index) = 0;
-            self.map.occupied.clear_unchecked(self.index);
-            (k, v)
-        };
-        self.map.size -= 1;
-        self.map.compact_chain(self.index);
-        drop(k);
-        old
+        self.remove_entry().1
     }
 
     #[inline]
     pub fn remove_entry(self) -> (K, V) {
-        let (k, v) = unsafe {
-            let k = self.map.keys.get_unchecked(self.index).assume_init_read();
-            let v = self.map.values.get_unchecked(self.index).assume_init_read();
-            *self.map.ctrl.get_unchecked_mut(self.index) = 0;
-            self.map.occupied.clear_unchecked(self.index);
-            (k, v)
-        };
-        self.map.size -= 1;
-        self.map.compact_chain(self.index);
-        (k, v)
+        self.map.remove_at(self.index)
     }
 }
 
@@ -814,19 +854,9 @@ impl<'a, K: Eq + Hash, V> Object2ObjectVacantEntry<'a, K, V> {
 
     #[inline]
     pub fn insert(self, value: V) -> &'a mut V {
-        let mut idx = self.index;
-        let mut tag = self.tag;
-        if self.map.size + 1 > self.map.resize_threshold {
-            self.map.increase_capacity();
-            (idx, _, tag) = self.map.find_slot_tagged(&self.key);
-        }
-        unsafe {
-            *self.map.ctrl.get_unchecked_mut(idx) = tag;
-            self.map.keys.get_unchecked_mut(idx).write(self.key);
-            self.map.values.get_unchecked_mut(idx).write(value);
-            self.map.occupied.set_unchecked(idx);
-        }
-        self.map.size += 1;
+        let idx = self
+            .map
+            .insert_vacant(self.index, self.tag, self.hash, self.key, value);
         unsafe { self.map.values.get_unchecked_mut(idx).assume_init_mut() }
     }
 }

@@ -4,7 +4,7 @@ use crate::buffer::{AtomicBuffer, DirectBuffer, MutableDirectBuffer};
 use crate::error::AgronaError;
 
 /// Bounds-checked sub-region view retaining ownership (e.g. `Arc<MappedFile>` or
-/// `Arc<AlignedBuffer>`) of the backing buffer without lifetime parameters.
+/// `Arc<AtomicAlignedBuffer>`) of the backing buffer without lifetime parameters.
 ///
 /// Useful for partitioning a single memory-mapped IPC region (`cnc.dat`, `LogBuffer`)
 /// into independent [`AtomicBuffer`] handles with zero `unsafe` in application code.
@@ -12,7 +12,7 @@ use crate::error::AgronaError;
 /// # Example
 /// ```
 /// use std::sync::Arc;
-/// use agrona::buffer::{AlignedBuffer, BufferSlice, DirectBuffer};
+/// use agrona::buffer::{AtomicAlignedBuffer, BufferSlice, DirectBuffer};
 /// use agrona::concurrent::broadcast::{
 ///     BroadcastBufferDescriptor, BroadcastReceiver, BroadcastTransmitter, CopyBroadcastReceiver,
 /// };
@@ -20,7 +20,7 @@ use crate::error::AgronaError;
 ///
 /// let ring_size = 1024 + RingBufferDescriptor::TRAILER_LENGTH;
 /// let bcast_size = 1024 + BroadcastBufferDescriptor::TRAILER_LENGTH;
-/// let region = Arc::new(AlignedBuffer::new(ring_size + bcast_size));
+/// let region = Arc::new(AtomicAlignedBuffer::new(ring_size + bcast_size));
 ///
 /// let ring_slice = BufferSlice::new(Arc::clone(&region), 0, ring_size).unwrap();
 /// let bcast_slice = BufferSlice::new(region, ring_size, bcast_size).unwrap();
@@ -43,54 +43,7 @@ pub struct BufferSlice<B> {
     length: usize,
 }
 
-impl<B: DirectBuffer> BufferSlice<B> {
-    /// Creates a bounded slice covering `[offset .. offset + length)` within `inner`.
-    pub fn new(inner: B, offset: usize, length: usize) -> Result<Self, AgronaError> {
-        let cap = inner.capacity();
-        if offset.checked_add(length).map_or(true, |end| end > cap) {
-            return Err(AgronaError::OutOfBounds(format!(
-                "BufferSlice offset={offset}, length={length} out of bounds for capacity={cap}"
-            )));
-        }
-        Ok(Self {
-            inner,
-            offset,
-            length,
-        })
-    }
-
-    /// Creates a slice spanning the full capacity of `inner`.
-    #[inline]
-    pub fn full(inner: B) -> Self {
-        let length = inner.capacity();
-        Self {
-            inner,
-            offset: 0,
-            length,
-        }
-    }
-
-    /// Sub-slices relative to `self`, keeping a flat offset into the underlying `B`.
-    pub fn slice(&self, rel_offset: usize, length: usize) -> Result<Self, AgronaError>
-    where
-        B: Clone,
-    {
-        if rel_offset
-            .checked_add(length)
-            .map_or(true, |end| end > self.length)
-        {
-            return Err(AgronaError::OutOfBounds(format!(
-                "BufferSlice sub-slice rel_offset={rel_offset}, length={length} out of bounds for slice length={}",
-                self.length
-            )));
-        }
-        Ok(Self {
-            inner: self.inner.clone(),
-            offset: self.offset + rel_offset,
-            length,
-        })
-    }
-
+impl<B> BufferSlice<B> {
     #[inline]
     pub fn inner(&self) -> &B {
         &self.inner
@@ -117,7 +70,96 @@ impl<B: DirectBuffer> BufferSlice<B> {
     }
 }
 
-impl<B: DirectBuffer> DirectBuffer for BufferSlice<B> {
+fn validate_range(offset: usize, length: usize, cap: usize) -> Result<(), AgronaError> {
+    if offset.checked_add(length).map_or(true, |end| end > cap) {
+        return Err(AgronaError::OutOfBounds(format!(
+            "BufferSlice offset={offset}, length={length} out of bounds for capacity={cap}"
+        )));
+    }
+    Ok(())
+}
+
+impl<B: AtomicBuffer> BufferSlice<B> {
+    /// Creates a bounded atomic slice covering `[offset .. offset + length)` within `inner`.
+    pub fn new(inner: B, offset: usize, length: usize) -> Result<Self, AgronaError> {
+        validate_range(offset, length, inner.capacity())?;
+        Ok(Self {
+            inner,
+            offset,
+            length,
+        })
+    }
+
+    /// Creates an atomic slice spanning the full capacity of `inner`.
+    #[inline]
+    pub fn full(inner: B) -> Self {
+        let length = inner.capacity();
+        Self {
+            inner,
+            offset: 0,
+            length,
+        }
+    }
+
+    /// Sub-slices relative to `self`, keeping a flat offset into the underlying `B`.
+    pub fn slice(&self, rel_offset: usize, length: usize) -> Result<Self, AgronaError>
+    where
+        B: Clone,
+    {
+        if rel_offset
+            .checked_add(length)
+            .map_or(true, |end| end > self.length)
+        {
+            return Err(AgronaError::OutOfBounds(format!(
+                "BufferSlice sub-slice rel_offset={rel_offset}, length={length} out of bounds for slice length={}",
+                self.length
+            )));
+        }
+        Self::new(self.inner.clone(), self.offset + rel_offset, length)
+    }
+}
+
+impl<B: DirectBuffer> BufferSlice<B> {
+    /// Creates a bounded [`DirectBuffer`] slice covering `[offset .. offset + length)` within `inner`.
+    pub fn new_direct(inner: B, offset: usize, length: usize) -> Result<Self, AgronaError> {
+        validate_range(offset, length, inner.capacity())?;
+        Ok(Self {
+            inner,
+            offset,
+            length,
+        })
+    }
+
+    /// Creates a [`DirectBuffer`] slice spanning the full capacity of `inner`.
+    #[inline]
+    pub fn full_direct(inner: B) -> Self {
+        let length = inner.capacity();
+        Self {
+            inner,
+            offset: 0,
+            length,
+        }
+    }
+
+    /// Sub-slices a [`DirectBuffer`] relative to `self`.
+    pub fn slice_direct(&self, rel_offset: usize, length: usize) -> Result<Self, AgronaError>
+    where
+        B: Clone,
+    {
+        if rel_offset
+            .checked_add(length)
+            .map_or(true, |end| end > self.length)
+        {
+            return Err(AgronaError::OutOfBounds(format!(
+                "BufferSlice sub-slice rel_offset={rel_offset}, length={length} out of bounds for slice length={}",
+                self.length
+            )));
+        }
+        Self::new_direct(self.inner.clone(), self.offset + rel_offset, length)
+    }
+}
+
+unsafe impl<B: DirectBuffer> DirectBuffer for BufferSlice<B> {
     #[inline]
     fn capacity(&self) -> usize {
         self.length
@@ -130,7 +172,7 @@ impl<B: DirectBuffer> DirectBuffer for BufferSlice<B> {
     }
 }
 
-impl<B: MutableDirectBuffer> MutableDirectBuffer for BufferSlice<B> {
+unsafe impl<B: MutableDirectBuffer> MutableDirectBuffer for BufferSlice<B> {
     #[inline]
     fn as_mut_ptr(&mut self) -> *mut u8 {
         // SAFETY: `self.offset <= self.inner.capacity()` verified on construction.
@@ -138,11 +180,21 @@ impl<B: MutableDirectBuffer> MutableDirectBuffer for BufferSlice<B> {
     }
 }
 
-impl<B: AtomicBuffer> AtomicBuffer for BufferSlice<B> {
+unsafe impl<B: AtomicBuffer> AtomicBuffer for BufferSlice<B> {
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.length
+    }
+
     #[inline]
     fn raw_ptr(&self) -> *mut u8 {
         // SAFETY: `self.offset <= self.inner.capacity()` verified on construction.
         unsafe { self.inner.raw_ptr().add(self.offset) }
+    }
+
+    #[inline(always)]
+    fn is_writable(&self) -> bool {
+        self.inner.is_writable()
     }
 
     #[inline(always)]

@@ -18,10 +18,12 @@
 //!
 //! # Quickstart
 //! ```
-//! use agrona::buffer::{AlignedBuffer, DirectBuffer};
+//! # #[cfg(feature = "alloc")]
+//! # fn main() {
+//! use agrona::buffer::{AtomicAlignedBuffer, DirectBuffer};
 //! use agrona::concurrent::ringbuffer::{OneToOneRingBuffer, RingBuffer, RingBufferDescriptor};
 //!
-//! let buf = AlignedBuffer::new(1024 + RingBufferDescriptor::TRAILER_LENGTH);
+//! let buf = AtomicAlignedBuffer::new(1024 + RingBufferDescriptor::TRAILER_LENGTH);
 //! let rb = OneToOneRingBuffer::new(buf).unwrap();
 //! assert!(rb.write(1, b"hello agrona").unwrap());
 //!
@@ -31,6 +33,9 @@
 //! }, 1);
 //! assert_eq!(count, 1);
 //! assert_eq!(received, vec![(1, b"hello agrona".to_vec())]);
+//! # }
+//! # #[cfg(not(feature = "alloc"))]
+//! # fn main() {}
 //! ```
 
 #[cfg(feature = "alloc")]
@@ -80,9 +85,9 @@ pub use ascii_encoding::AsciiEncoding;
 pub use bit_util::BitUtil;
 #[cfg(feature = "alloc")]
 pub use buffer::{
-    AlignedBuffer, AsciiSequenceView, AtomicBuffer, BufferSlice, ByteOrder, DirectBuffer,
-    ExpandableArrayBuffer, ExpandableDirectByteBuffer, ExpandableRingBuffer, MutableDirectBuffer,
-    PrintBufferUtil, UnsafeBuffer, UnsafeBufferMut, UnsafeBufferRef,
+    AlignedBuffer, AsciiSequenceView, AtomicAlignedBuffer, AtomicBuffer, BufferSlice, ByteOrder,
+    DirectBuffer, ExpandableArrayBuffer, ExpandableDirectByteBuffer, ExpandableRingBuffer,
+    MutableDirectBuffer, PrintBufferUtil, UnsafeBuffer, UnsafeBufferMut, UnsafeBufferRef,
 };
 pub use checksum::{Checksum, Crc32, Crc32c};
 #[cfg(feature = "std")]
@@ -117,15 +122,18 @@ pub use verify::Verify;
 
 #[cfg(all(test, feature = "alloc"))]
 mod phase1_tests {
-    use alloc::vec;
     use super::*;
+    use alloc::{vec, vec::Vec};
 
     #[test]
     fn test_bit_util() {
         assert_eq!(BitUtil::find_next_positive_power_of_two_i32(0), 1);
         assert_eq!(BitUtil::find_next_positive_power_of_two_i32(1), 1);
         assert_eq!(BitUtil::find_next_positive_power_of_two_i32(3), 4);
-        assert_eq!(BitUtil::find_next_positive_power_of_two_i32(1 << 30), 1 << 30);
+        assert_eq!(
+            BitUtil::find_next_positive_power_of_two_i32(1 << 30),
+            1 << 30
+        );
         assert_eq!(
             BitUtil::find_next_positive_power_of_two_i32((1 << 30) + 1),
             i32::MIN
@@ -156,13 +164,31 @@ mod phase1_tests {
         assert_eq!(AsciiEncoding::digit_count_i64(i64::MAX), 19);
         assert_eq!(AsciiEncoding::digit_count_u64(u64::MAX), 20);
 
-        assert_eq!(AsciiEncoding::parse_int_ascii(b"-2147483648").unwrap(), i32::MIN);
-        assert_eq!(AsciiEncoding::parse_int_ascii(b"2147483647").unwrap(), i32::MAX);
-        assert_eq!(AsciiEncoding::parse_int_ascii(b"000000000000042").unwrap(), 42);
+        assert_eq!(
+            AsciiEncoding::parse_int_ascii(b"-2147483648").unwrap(),
+            i32::MIN
+        );
+        assert_eq!(
+            AsciiEncoding::parse_int_ascii(b"2147483647").unwrap(),
+            i32::MAX
+        );
+        assert_eq!(
+            AsciiEncoding::parse_int_ascii(b"000000000000042").unwrap(),
+            42
+        );
         assert!(AsciiEncoding::parse_int_ascii(b"00000000002147483648").is_err());
-        assert_eq!(AsciiEncoding::parse_long_ascii(b"-9223372036854775808").unwrap(), i64::MIN);
-        assert_eq!(AsciiEncoding::parse_long_ascii(b"9223372036854775807").unwrap(), i64::MAX);
-        assert_eq!(AsciiEncoding::parse_long_ascii(b"0000000000000000000012345").unwrap(), 12345);
+        assert_eq!(
+            AsciiEncoding::parse_long_ascii(b"-9223372036854775808").unwrap(),
+            i64::MIN
+        );
+        assert_eq!(
+            AsciiEncoding::parse_long_ascii(b"9223372036854775807").unwrap(),
+            i64::MAX
+        );
+        assert_eq!(
+            AsciiEncoding::parse_long_ascii(b"0000000000000000000012345").unwrap(),
+            12345
+        );
 
         let mut buf = [0u8; 32];
         let n = AsciiEncoding::write_int_ascii(&mut buf, i32::MIN);

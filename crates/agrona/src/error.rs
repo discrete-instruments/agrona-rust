@@ -184,14 +184,14 @@ mod std_handlers {
 
     impl CloseHelper {
         /// Closes `resource`, ignoring any error.
-        pub fn quiet_close<C: Closeable>(resource: Option<&mut C>) {
+        pub fn quiet_close<C: Closeable + ?Sized>(resource: Option<&mut C>) {
             if let Some(res) = resource {
                 let _ = res.close();
             }
         }
 
         /// Closes all resources in `resources`, ignoring any errors.
-        pub fn quiet_close_all<'a, C: Closeable + 'a>(
+        pub fn quiet_close_all<'a, C: Closeable + ?Sized + 'a>(
             resources: impl IntoIterator<Item = &'a mut C>,
         ) {
             for res in resources {
@@ -200,15 +200,15 @@ mod std_handlers {
         }
 
         /// Closes `resource`, returning any error.
-        pub fn close<C: Closeable>(resource: Option<&mut C>) -> Result<(), C::Error> {
+        pub fn close<C: Closeable + ?Sized>(resource: Option<&mut C>) -> Result<(), C::Error> {
             match resource {
                 Some(res) => res.close(),
                 None => Ok(()),
             }
         }
 
-        /// Closes every resource in `resources`, returning the first error if any occurred.
-        pub fn close_all<'a, C: Closeable + 'a>(
+        /// Closes every resource in `resources`, returning all errors collected if any occurred.
+        pub fn close_all<'a, C: Closeable + ?Sized + 'a>(
             resources: impl IntoIterator<Item = &'a mut C>,
         ) -> Result<(), Vec<C::Error>> {
             let mut errors = Vec::new();
@@ -225,7 +225,7 @@ mod std_handlers {
         }
 
         /// Closes `resource` and forwards any error to `handler`.
-        pub fn close_with_handler<C: Closeable>(
+        pub fn close_with_handler<C: Closeable + ?Sized>(
             handler: Option<&dyn ErrorHandler>,
             resource: Option<&mut C>,
         ) -> Result<(), AgronaError> {
@@ -245,7 +245,7 @@ mod std_handlers {
         }
 
         /// Closes all resources in `resources` and forwards every error to `handler`.
-        pub fn close_all_with_handler<'a, C: Closeable + 'a>(
+        pub fn close_all_with_handler<'a, C: Closeable + ?Sized + 'a>(
             handler: Option<&dyn ErrorHandler>,
             resources: impl IntoIterator<Item = &'a mut C>,
         ) -> Result<(), AgronaError> {

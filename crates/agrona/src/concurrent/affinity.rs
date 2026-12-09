@@ -19,31 +19,21 @@ impl ThreadAffinity {
 
         #[cfg(target_os = "linux")]
         {
-            let num_cpus = unsafe {
-                crate::sys::unix::sysconf(crate::sys::unix::_SC_NPROCESSORS_CONF)
-            };
-            if num_cpus <= 0 {
-                return Err(ThreadAffinityError::OsError {
-                    tid,
-                    action: "set",
-                    source: std::io::Error::last_os_error(),
-                });
-            }
-            let num_cpus = num_cpus as usize;
-            for (i, &cpu) in cpus.iter().enumerate() {
-                if (cpu as usize) >= num_cpus {
-                    return Err(ThreadAffinityError::InvalidArgument(format!(
-                        "cpu out of bounds for configured CPUs ({num_cpus}): cpus[{i}]={cpu}"
-                    )));
-                }
-            }
+            const MAX_CPUSET_WORDS: usize = 1 << 16;
             let bits_per_word = usize::BITS as usize;
-            let words = num_cpus.div_ceil(bits_per_word).max(1);
+            let max_cpu = cpus.iter().copied().max().unwrap_or(0) as usize;
+            let needed_words = max_cpu / bits_per_word + 1;
+            if needed_words > MAX_CPUSET_WORDS {
+                return Err(ThreadAffinityError::InvalidArgument(format!(
+                    "cpu={max_cpu} exceeds supported cpumask range"
+                )));
+            }
+            let mask_words = Self::linux_probe_cpumask_words(tid, "set")?;
+            let words = mask_words.max(needed_words);
             let mut mask = vec![0usize; words];
             for &cpu in cpus {
                 let idx = cpu as usize;
-                let word = idx / bits_per_word;
-                mask[word] |= 1usize << (idx % bits_per_word);
+                mask[idx / bits_per_word] |= 1usize << (idx % bits_per_word);
             }
             let rc = unsafe {
                 crate::sys::unix::sched_setaffinity(
@@ -63,35 +53,33 @@ impl ThreadAffinity {
         }
         #[cfg(windows)]
         {
-            let mut proc_mask: usize = 0;
-            let mut sys_mask: usize = 0;
-            let ok = unsafe {
-                crate::sys::windows::GetProcessAffinityMask(
-                    crate::sys::windows::GetCurrentProcess(),
-                    &mut proc_mask,
-                    &mut sys_mask,
-                )
-            };
-            if ok == 0 {
-                return Err(ThreadAffinityError::OsError {
-                    tid,
-                    action: "set",
-                    source: std::io::Error::last_os_error(),
-                });
-            }
+            let bits_per_group = usize::BITS as u32;
+            let target_group = (cpus[0] as u32 / bits_per_group) as u16;
             let mut mask = 0usize;
             for (i, &cpu) in cpus.iter().enumerate() {
-                let bit = cpu as u32;
-                if bit >= usize::BITS || (proc_mask & (1usize << bit)) == 0 {
+                let group = (cpu as u32 / bits_per_group) as u16;
+                if group != target_group {
                     return Err(ThreadAffinityError::InvalidArgument(format!(
-                        "cpu {cpu} (cpus[{i}]) unavailable in process affinity mask {proc_mask:#x}"
+                        "cpus[{i}]={cpu} belongs to processor group {group}, expected group {target_group}"
                     )));
                 }
+                let bit = (cpu as u32) % bits_per_group;
                 mask |= 1usize << bit;
             }
             let handle = Self::win_open_thread(tid, "set")?;
-            let prev = unsafe { crate::sys::windows::SetThreadAffinityMask(handle.raw, mask) };
-            if prev == 0 {
+            let affinity = crate::sys::windows::GroupAffinity {
+                mask,
+                group: target_group,
+                reserved: [0; 3],
+            };
+            let ok = unsafe {
+                crate::sys::windows::SetThreadGroupAffinity(
+                    handle.raw,
+                    &affinity,
+                    core::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
                 return Err(ThreadAffinityError::OsError {
                     tid,
                     action: "set",
@@ -113,43 +101,8 @@ impl ThreadAffinity {
 
         #[cfg(target_os = "linux")]
         {
-            let num_cpus = unsafe {
-                crate::sys::unix::sysconf(crate::sys::unix::_SC_NPROCESSORS_CONF)
-            };
-            if num_cpus <= 0 {
-                return Err(ThreadAffinityError::OsError {
-                    tid,
-                    action: "get",
-                    source: std::io::Error::last_os_error(),
-                });
-            }
+            let mask = Self::linux_get_cpumask(tid, "get")?;
             let bits_per_word = usize::BITS as usize;
-            let min_words = 128usize.div_ceil(core::mem::size_of::<usize>());
-            let mut words = (num_cpus as usize).div_ceil(bits_per_word).max(min_words);
-            let mut mask;
-            loop {
-                mask = vec![0usize; words];
-                let rc = unsafe {
-                    crate::sys::unix::sched_getaffinity(
-                        tid,
-                        mask.len() * core::mem::size_of::<usize>(),
-                        mask.as_mut_ptr(),
-                    )
-                };
-                if rc >= 0 {
-                    break;
-                }
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(crate::sys::unix::EINVAL) && words < (1 << 16) {
-                    words *= 2;
-                    continue;
-                }
-                return Err(ThreadAffinityError::OsError {
-                    tid,
-                    action: "get",
-                    source: err,
-                });
-            }
             let max_bits = mask.len() * bits_per_word;
             let mut cpus = Vec::new();
             for cpu in 0..max_bits {
@@ -163,15 +116,14 @@ impl ThreadAffinity {
         }
         #[cfg(windows)]
         {
-            let mut proc_mask: usize = 0;
-            let mut sys_mask: usize = 0;
-            let ok = unsafe {
-                crate::sys::windows::GetProcessAffinityMask(
-                    crate::sys::windows::GetCurrentProcess(),
-                    &mut proc_mask,
-                    &mut sys_mask,
-                )
+            let handle = Self::win_open_thread(tid, "get")?;
+            let mut affinity = crate::sys::windows::GroupAffinity {
+                mask: 0,
+                group: 0,
+                reserved: [0; 3],
             };
+            let ok =
+                unsafe { crate::sys::windows::GetThreadGroupAffinity(handle.raw, &mut affinity) };
             if ok == 0 {
                 return Err(ThreadAffinityError::OsError {
                     tid,
@@ -179,24 +131,11 @@ impl ThreadAffinity {
                     source: std::io::Error::last_os_error(),
                 });
             }
-            let handle = Self::win_open_thread(tid, "get")?;
-            let prev = unsafe {
-                crate::sys::windows::SetThreadAffinityMask(handle.raw, proc_mask)
-            };
-            if prev == 0 {
-                return Err(ThreadAffinityError::OsError {
-                    tid,
-                    action: "get",
-                    source: std::io::Error::last_os_error(),
-                });
-            }
-            unsafe {
-                let _ = crate::sys::windows::SetThreadAffinityMask(handle.raw, prev);
-            }
+            let base = (affinity.group as i32) * (usize::BITS as i32);
             let mut cpus = Vec::new();
-            for cpu in 0..usize::BITS {
-                if (prev & (1usize << cpu)) != 0 {
-                    cpus.push(cpu as i32);
+            for bit in 0..usize::BITS {
+                if (affinity.mask & (1usize << bit)) != 0 {
+                    cpus.push(base + bit as i32);
                 }
             }
             Ok(cpus)
@@ -208,8 +147,69 @@ impl ThreadAffinity {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn linux_probe_cpumask_words(
+        tid: i32,
+        action: &'static str,
+    ) -> Result<usize, ThreadAffinityError> {
+        let mask = Self::linux_get_cpumask(tid, action)?;
+        Ok(mask.len())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_get_cpumask(
+        tid: i32,
+        action: &'static str,
+    ) -> Result<Vec<usize>, ThreadAffinityError> {
+        unsafe { crate::sys::unix::set_errno(0) };
+        let num_cpus = unsafe { crate::sys::unix::sysconf(crate::sys::unix::_SC_NPROCESSORS_CONF) };
+        if num_cpus <= 0 {
+            let err = unsafe { crate::sys::unix::last_errno() };
+            if err != 0 {
+                return Err(ThreadAffinityError::OsError {
+                    tid,
+                    action,
+                    source: std::io::Error::from_raw_os_error(err),
+                });
+            }
+        }
+        let bits_per_word = usize::BITS as usize;
+        let min_words = 128usize.div_ceil(core::mem::size_of::<usize>());
+        let mut words = if num_cpus > 0 {
+            (num_cpus as usize).div_ceil(bits_per_word).max(min_words)
+        } else {
+            min_words
+        };
+        loop {
+            let mut mask = vec![0usize; words];
+            let rc = unsafe {
+                crate::sys::unix::sched_getaffinity(
+                    tid,
+                    mask.len() * core::mem::size_of::<usize>(),
+                    mask.as_mut_ptr(),
+                )
+            };
+            if rc >= 0 {
+                return Ok(mask);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(crate::sys::unix::EINVAL) && words < (1 << 16) {
+                words *= 2;
+                continue;
+            }
+            return Err(ThreadAffinityError::OsError {
+                tid,
+                action,
+                source: err,
+            });
+        }
+    }
+
     #[cfg(windows)]
-    fn win_open_thread(tid: i32, action: &'static str) -> Result<WinThreadHandle, ThreadAffinityError> {
+    fn win_open_thread(
+        tid: i32,
+        action: &'static str,
+    ) -> Result<WinThreadHandle, ThreadAffinityError> {
         if tid == Self::CURRENT_THREAD {
             return Ok(WinThreadHandle {
                 raw: unsafe { crate::sys::windows::GetCurrentThread() },
@@ -256,7 +256,7 @@ impl ThreadAffinity {
     fn validate_cpus(cpus: &[i32]) -> Result<(), ThreadAffinityError> {
         if cpus.is_empty() {
             return Err(ThreadAffinityError::InvalidArgument(
-                "cpus must not be null or empty".to_string(),
+                "cpus must not be empty".to_string(),
             ));
         }
         for (i, &cpu) in cpus.iter().enumerate() {

@@ -1,9 +1,8 @@
-#[cfg(feature = "std")]
-use core::cell::Cell;
 use alloc::format;
 use alloc::string::String;
-use alloc::vec;
 use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use core::cell::Cell;
 #[cfg(feature = "std")]
 use std::collections::hash_map::RandomState;
 #[cfg(feature = "std")]
@@ -142,8 +141,8 @@ impl BitUtil {
 
     #[inline]
     pub const fn next(current: usize, max: usize) -> usize {
-        let n = current + 1;
-        if n == max {
+        let n = current.wrapping_add(1);
+        if n >= max {
             0
         } else {
             n
@@ -195,17 +194,26 @@ impl BitUtil {
     }
 
     pub fn to_hex_bytes_range(buffer: &[u8], offset: usize, length: usize) -> Vec<u8> {
-        let slice = &buffer[offset..offset + length];
-        let mut output = vec![0u8; length << 1];
-        for (&b, pair) in slice.iter().zip(output.chunks_exact_mut(2)) {
-            pair[0] = HEX_DIGIT_TABLE[(b >> 4) as usize];
-            pair[1] = HEX_DIGIT_TABLE[(b & 0x0F) as usize];
+        let end = offset.checked_add(length).expect("hex range overflow");
+        let slice = &buffer[offset..end];
+        let out_len = length.checked_shl(1).expect("hex output length overflow");
+        let mut output = Vec::with_capacity(out_len);
+        // SAFETY: `output` has spare capacity for `out_len` bytes and every byte is written below.
+        unsafe {
+            let mut dst = output.as_mut_ptr();
+            for &b in slice {
+                *dst = HEX_DIGIT_TABLE[(b >> 4) as usize];
+                *dst.add(1) = HEX_DIGIT_TABLE[(b & 0x0F) as usize];
+                dst = dst.add(2);
+            }
+            output.set_len(out_len);
         }
         output
     }
 
     pub fn to_hex_str_range(s: &str, offset: usize, length: usize) -> Vec<u8> {
-        let mut output = Vec::with_capacity(length << 1);
+        let est_chars = length.min(s.len());
+        let mut output = Vec::with_capacity(est_chars.saturating_mul(2));
         for ch in s.chars().skip(offset).take(length) {
             let b = ch as u8;
             output.push(HEX_DIGIT_TABLE[(b >> 4) as usize]);

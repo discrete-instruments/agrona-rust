@@ -12,15 +12,22 @@ use crate::error::AgronaError;
 pub struct SemanticVersion(pub i32);
 
 impl SemanticVersion {
+    /// Packs `major`, `minor`, and `patch` into a 32-bit version integer in `const` contexts,
+    /// returning `None` if all three components are zero.
+    #[inline]
+    pub const fn try_compose(major: u8, minor: u8, patch: u8) -> Option<i32> {
+        if major == 0 && minor == 0 && patch == 0 {
+            None
+        } else {
+            Some(((major as i32) << 16) | ((minor as i32) << 8) | (patch as i32))
+        }
+    }
+
     #[cfg(feature = "alloc")]
     #[inline]
     pub fn compose(major: u8, minor: u8, patch: u8) -> Result<i32, AgronaError> {
-        if major == 0 && minor == 0 && patch == 0 {
-            return Err(AgronaError::InvalidArgument(
-                "all parts cannot be zero".into(),
-            ));
-        }
-        Ok(((major as i32) << 16) | ((minor as i32) << 8) | (patch as i32))
+        Self::try_compose(major, minor, patch)
+            .ok_or_else(|| AgronaError::InvalidArgument("all parts cannot be zero".into()))
     }
 
     #[cfg(feature = "alloc")]

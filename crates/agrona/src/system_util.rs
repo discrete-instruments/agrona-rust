@@ -121,21 +121,114 @@ impl SystemUtil {
         action: PropertyAction,
         props: &mut HashMap<String, String>,
     ) {
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+        fn is_prop_ws(ch: char) -> bool {
+            matches!(ch, ' ' | '\t' | '\x0c')
+        }
+
+        fn unescape_properties(s: &str) -> String {
+            let mut out = String::with_capacity(s.len());
+            let mut chars = s.chars();
+            while let Some(ch) = chars.next() {
+                if ch != '\\' {
+                    out.push(ch);
+                    continue;
+                }
+                match chars.next() {
+                    Some('t') => out.push('\t'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('f') => out.push('\x0c'),
+                    Some('u') => {
+                        let mut code = 0u32;
+                        let mut count = 0;
+                        let saved = chars.clone();
+                        for _ in 0..4 {
+                            if let Some(d) = chars.next().and_then(|c| c.to_digit(16)) {
+                                code = (code << 4) | d;
+                                count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if count == 4 {
+                            if let Some(decoded) = char::from_u32(code) {
+                                out.push(decoded);
+                                continue;
+                            }
+                        }
+                        chars = saved;
+                        out.push('u');
+                    }
+                    Some(other) => out.push(other),
+                    None => {}
+                }
+            }
+            out
+        }
+
+        let mut logical = String::new();
+        let mut continuing = false;
+        let mut lines = content.lines().peekable();
+        while let Some(raw_line) = lines.next() {
+            let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+            let trimmed = line.trim_start_matches(is_prop_ws);
+            if !continuing {
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+                    continue;
+                }
+                logical.clear();
+            }
+
+            let trailing_bs = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+            let has_continuation = (trailing_bs & 1) == 1 && lines.peek().is_some();
+            if has_continuation {
+                logical.push_str(&trimmed[..trimmed.len() - 1]);
+                continuing = true;
                 continue;
             }
-            let sep = line.find(['=', ':']);
-            let (key, val) = match sep {
-                Some(idx) => (line[..idx].trim(), line[idx + 1..].trim()),
-                None => (line, ""),
+            logical.push_str(trimmed);
+            continuing = false;
+
+            // Find first unescaped key/value separator (`=`, `:`, or whitespace).
+            let mut sep_idx = None;
+            let mut sep_char = '\0';
+            let mut escaped = false;
+            for (idx, ch) in logical.char_indices() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '=' || ch == ':' || is_prop_ws(ch) {
+                    sep_idx = Some(idx);
+                    sep_char = ch;
+                    break;
+                }
+            }
+
+            let (raw_key, raw_val) = match sep_idx {
+                Some(idx) => {
+                    let key_part = &logical[..idx];
+                    let mut rest = &logical[idx + sep_char.len_utf8()..];
+                    rest = rest.trim_start_matches(is_prop_ws);
+                    if is_prop_ws(sep_char) {
+                        if let Some(after_eq) = rest.strip_prefix(['=', ':']) {
+                            rest = after_eq.trim_start_matches(is_prop_ws);
+                        }
+                    }
+                    (key_part, rest)
+                }
+                None => (logical.as_str(), ""),
             };
+
+            let key = unescape_properties(raw_key);
             if key.is_empty() {
                 continue;
             }
-            if action == PropertyAction::Replace || !props.contains_key(key) {
-                props.insert(key.to_string(), val.to_string());
+            let val = unescape_properties(raw_val);
+            if action == PropertyAction::Replace || !props.contains_key(&key) {
+                props.insert(key, val);
             }
         }
     }
@@ -174,9 +267,7 @@ impl SystemUtil {
         let prefix = &bytes[..bytes.len() - 1];
         let val = AsciiEncoding::parse_long_ascii(prefix)?;
         val.checked_mul(multiplier).ok_or_else(|| {
-            AgronaError::InvalidArgument(format!(
-                "{property_name}: {property_value} overflows i64"
-            ))
+            AgronaError::InvalidArgument(format!("{property_name}: {property_value} overflows i64"))
         })
     }
 
@@ -242,7 +333,6 @@ impl SystemUtil {
             b'n' | b'N' => (bytes.len() - 2, 1),
             b'u' | b'U' => (bytes.len() - 2, 1_000),
             b'm' | b'M' => (bytes.len() - 2, 1_000_000),
-            b's' | b'S' => (bytes.len() - 2, 1_000_000_000),
             c if AsciiEncoding::is_digit(c) => (bytes.len() - 1, 1_000_000_000),
             _ => {
                 return Err(AgronaError::InvalidArgument(format!(

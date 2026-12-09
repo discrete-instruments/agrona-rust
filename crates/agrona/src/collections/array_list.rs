@@ -101,6 +101,11 @@ impl<T: PrimitiveInt> PrimitiveArrayList<T> {
 
     #[inline]
     pub fn insert(&mut self, index: usize, element: T) {
+        assert!(
+            index <= self.elements.len(),
+            "insertion index (is {index}) should be <= len (is {})",
+            self.elements.len()
+        );
         if self.elements.len() == self.elements.capacity() {
             self.grow_1_5x(self.elements.len() + 1);
         }
@@ -173,16 +178,14 @@ impl<T: PrimitiveInt> PrimitiveArrayList<T> {
         if other.is_empty() {
             return false;
         }
-        self.ensure_capacity(self.elements.len() + other.len());
-        if self.null_value == other.null_value {
-            self.elements.extend_from_slice(&other.elements);
-        } else {
-            for &v in &other.elements {
-                self.elements.push(if v == other.null_value {
-                    self.null_value
-                } else {
-                    v
-                });
+        let start = self.elements.len();
+        self.ensure_capacity(start.saturating_add(other.len()));
+        self.elements.extend_from_slice(&other.elements);
+        if self.null_value != other.null_value {
+            for elem in &mut self.elements[start..] {
+                if *elem == other.null_value {
+                    *elem = self.null_value;
+                }
             }
         }
         true
@@ -266,11 +269,14 @@ impl<T: PrimitiveInt> PartialEq for PrimitiveArrayList<T> {
         if self.null_value == other.null_value {
             return self.elements == other.elements;
         }
-        self.elements.iter().zip(other.elements.iter()).all(|(&a, &b)| {
-            let a_null = a == self.null_value;
-            let b_null = b == other.null_value;
-            (a_null && b_null) || (!a_null && !b_null && a == b)
-        })
+        self.elements
+            .iter()
+            .zip(other.elements.iter())
+            .all(|(&a, &b)| {
+                let a_null = a == self.null_value;
+                let b_null = b == other.null_value;
+                (a_null && b_null) || (!a_null && !b_null && a == b)
+            })
     }
 }
 
@@ -278,7 +284,10 @@ impl<T: PrimitiveInt> Eq for PrimitiveArrayList<T> {}
 
 impl<T: PrimitiveInt> Hash for PrimitiveArrayList<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.elements.hash(state);
+        self.elements.len().hash(state);
+        for &v in &self.elements {
+            (v != self.null_value).then_some(v).hash(state);
+        }
     }
 }
 
@@ -314,8 +323,13 @@ impl<T: PrimitiveInt> Extend<T> for PrimitiveArrayList<T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        if lower > 0 {
-            self.ensure_capacity(self.elements.len() + lower);
+        if lower > 0 && lower <= ArrayUtil::MAX_CAPACITY {
+            self.ensure_capacity(
+                self.elements
+                    .len()
+                    .saturating_add(lower)
+                    .min(ArrayUtil::MAX_CAPACITY),
+            );
         }
         for item in iter {
             self.add(item);

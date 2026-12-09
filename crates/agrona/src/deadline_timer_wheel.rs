@@ -77,6 +77,7 @@ pub struct DeadlineTimerWheel {
     allocation_bits_to_shift: u32,
     poll_index: usize,
     is_polling_expired_tick: bool,
+    active_poll_spoke: usize,
     active_poll_slot: usize,
     wheel: Vec<i64>,
     spoke_counts: Vec<u32>,
@@ -85,6 +86,27 @@ pub struct DeadlineTimerWheel {
 
 struct PollScope<'a> {
     inner: &'a mut DeadlineTimerWheel,
+    prev_is_polling_expired_tick: bool,
+    prev_active_poll_spoke: usize,
+    prev_active_poll_slot: usize,
+}
+
+impl<'a> PollScope<'a> {
+    #[inline]
+    fn enter(inner: &'a mut DeadlineTimerWheel, is_polling_expired_tick: bool) -> Self {
+        let prev_is_polling_expired_tick = inner.is_polling_expired_tick;
+        let prev_active_poll_spoke = inner.active_poll_spoke;
+        let prev_active_poll_slot = inner.active_poll_slot;
+        inner.is_polling_expired_tick = is_polling_expired_tick;
+        inner.active_poll_spoke = usize::MAX;
+        inner.active_poll_slot = usize::MAX;
+        Self {
+            inner,
+            prev_is_polling_expired_tick,
+            prev_active_poll_spoke,
+            prev_active_poll_slot,
+        }
+    }
 }
 
 impl Deref for PollScope<'_> {
@@ -105,15 +127,19 @@ impl DerefMut for PollScope<'_> {
 
 impl Drop for PollScope<'_> {
     fn drop(&mut self) {
-        self.inner.is_polling_expired_tick = false;
-        self.inner.active_poll_slot = usize::MAX;
+        self.inner.is_polling_expired_tick = self.prev_is_polling_expired_tick;
+        self.inner.active_poll_spoke = self.prev_active_poll_spoke;
+        self.inner.active_poll_slot = self.prev_active_poll_slot;
     }
 }
 
 impl DeadlineTimerWheel {
     pub const NULL_DEADLINE: i64 = i64::MAX;
     pub const DEFAULT_INITIAL_TICK_ALLOCATION: usize = 16;
+    #[cfg(target_pointer_width = "64")]
     const MAX_WHEEL_SLOTS: usize = 1 << 30;
+    #[cfg(not(target_pointer_width = "64"))]
+    const MAX_WHEEL_SLOTS: usize = 1 << 26;
 
     pub fn new(
         time_unit: TimeUnit,
@@ -174,6 +200,7 @@ impl DeadlineTimerWheel {
             allocation_bits_to_shift: initial_tick_allocation.trailing_zeros(),
             poll_index: 0,
             is_polling_expired_tick: false,
+            active_poll_spoke: usize::MAX,
             active_poll_slot: usize::MAX,
             wheel: vec![Self::NULL_DEADLINE; total_slots],
             spoke_counts: vec![0u32; ticks_per_wheel],
@@ -273,17 +300,16 @@ impl DeadlineTimerWheel {
         };
         let reserved_slot = self.active_poll_slot;
 
-        let deadline_tick =
-            ((deadline.wrapping_sub(self.start_time)) >> self.resolution_bits_to_shift)
-                .max(earliest_tick);
+        let deadline_tick = ((deadline.wrapping_sub(self.start_time))
+            >> self.resolution_bits_to_shift)
+            .max(earliest_tick);
         let spoke_index = (deadline_tick as usize) & self.tick_mask;
         let tick_start_index = spoke_index << self.allocation_bits_to_shift;
 
         // SAFETY: `spoke_index = deadline_tick & tick_mask < ticks_per_wheel == spoke_counts.len()`,
         // and `tick_start_index + self.tick_allocation <= self.wheel.len()`.
         let count = unsafe { *self.spoke_counts.get_unchecked(spoke_index) } as usize;
-        let in_active_spoke = reserved_slot != usize::MAX
-            && spoke_index == ((self.current_tick as usize) & self.tick_mask);
+        let in_active_spoke = reserved_slot != usize::MAX && spoke_index == self.active_poll_spoke;
         if count == 0 && !(in_active_spoke && reserved_slot == 0) {
             unsafe {
                 *self.wheel.get_unchecked_mut(tick_start_index) = deadline;
@@ -344,7 +370,8 @@ impl DeadlineTimerWheel {
             && tick_index >= 0
             && (tick_index as usize) < self.tick_allocation
         {
-            let idx = ((spoke_index as usize) << self.allocation_bits_to_shift) + tick_index as usize;
+            let idx =
+                ((spoke_index as usize) << self.allocation_bits_to_shift) + tick_index as usize;
             if self.wheel[idx] != Self::NULL_DEADLINE {
                 self.wheel[idx] = Self::NULL_DEADLINE;
                 self.spoke_counts[spoke_index as usize] -= 1;
@@ -366,7 +393,8 @@ impl DeadlineTimerWheel {
             && tick_index >= 0
             && (tick_index as usize) < self.tick_allocation
         {
-            let idx = ((spoke_index as usize) << self.allocation_bits_to_shift) + tick_index as usize;
+            let idx =
+                ((spoke_index as usize) << self.allocation_bits_to_shift) + tick_index as usize;
             return self.wheel[idx];
         }
         Self::NULL_DEADLINE
@@ -444,8 +472,7 @@ impl DeadlineTimerWheel {
             }
             let length = self.tick_allocation;
             let is_expired_tick = now >= self.current_tick_time0();
-            let mut scope = PollScope { inner: self };
-            scope.is_polling_expired_tick = is_expired_tick;
+            let mut scope = PollScope::enter(self, is_expired_tick);
 
             let mut i = 0usize;
             while i < length && expiry_limit > timers_expired {
@@ -457,28 +484,38 @@ impl DeadlineTimerWheel {
                     unsafe {
                         *scope.wheel.get_unchecked_mut(wheel_index) = Self::NULL_DEADLINE;
                         *scope.spoke_counts.get_unchecked_mut(spoke_index) -= 1;
+                        *scope.free_hints.get_unchecked_mut(spoke_index) = poll_idx;
                     }
                     scope.timer_count -= 1;
                     timers_expired += 1;
+                    scope.active_poll_spoke = spoke_index;
                     scope.active_poll_slot = poll_idx;
 
                     let timer_id = Self::timer_id_for_slot(spoke_index, poll_idx);
                     let time_unit = scope.time_unit;
                     let accepted = handler(&mut scope, time_unit, now, timer_id);
+                    scope.active_poll_spoke = usize::MAX;
                     scope.active_poll_slot = usize::MAX;
                     if !accepted {
                         let restore_idx =
                             (spoke_index << scope.allocation_bits_to_shift) + poll_idx;
-                        unsafe {
-                            *scope.wheel.get_unchecked_mut(restore_idx) = deadline;
-                            *scope.spoke_counts.get_unchecked_mut(spoke_index) += 1;
+                        if unsafe { *scope.wheel.get_unchecked(restore_idx) } == Self::NULL_DEADLINE
+                        {
+                            unsafe {
+                                *scope.wheel.get_unchecked_mut(restore_idx) = deadline;
+                                *scope.spoke_counts.get_unchecked_mut(spoke_index) += 1;
+                            }
+                            scope.timer_count += 1;
                         }
-                        scope.timer_count += 1;
                         return timers_expired - 1;
                     }
                 }
 
-                scope.poll_index = if poll_idx + 1 >= length { 0 } else { poll_idx + 1 };
+                scope.poll_index = if poll_idx + 1 >= length {
+                    0
+                } else {
+                    poll_idx + 1
+                };
                 if unsafe { *scope.spoke_counts.get_unchecked(spoke_index) } == 0 {
                     break;
                 }
@@ -487,8 +524,6 @@ impl DeadlineTimerWheel {
 
             if expiry_limit > timers_expired && now >= scope.current_tick_time0() {
                 scope.current_tick = scope.current_tick.wrapping_add(1);
-                scope.poll_index = 0;
-            } else if scope.poll_index >= scope.tick_allocation {
                 scope.poll_index = 0;
             }
         } else if now >= self.current_tick_time0() {
@@ -524,12 +559,16 @@ impl DeadlineTimerWheel {
         let mut new_wheel = vec![Self::NULL_DEADLINE; new_len];
         for (spoke, &count) in self.spoke_counts.iter().enumerate() {
             if count == 0 {
+                self.free_hints[spoke] = 0;
                 continue;
             }
             let old_start = spoke << old_shift;
             let new_start = spoke << new_shift;
             new_wheel[new_start..new_start + old_allocation]
                 .copy_from_slice(&self.wheel[old_start..old_start + old_allocation]);
+            if count as usize == old_allocation {
+                self.free_hints[spoke] = old_allocation;
+            }
         }
 
         self.wheel = new_wheel;

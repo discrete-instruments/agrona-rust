@@ -2,7 +2,7 @@ use core::time::Duration;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 
-use agrona::buffer::{AlignedBuffer, AtomicBuffer, DirectBuffer, ExpandableArrayBuffer};
+use agrona::buffer::{AtomicAlignedBuffer, AtomicBuffer, DirectBuffer, ExpandableArrayBuffer};
 use agrona::concurrent::broadcast::{
     BroadcastBufferDescriptor, BroadcastReceiver, BroadcastTransmitter, CopyBroadcastReceiver,
 };
@@ -28,7 +28,7 @@ use agrona::error::{AgronaError, FnErrorHandler, ThreadAffinityError};
 #[test]
 fn test_one_to_one_ring_buffer_wrap_claim_controlled_read_and_panic() {
     let cap = 64usize;
-    let buf = AlignedBuffer::new(cap + RingBufferDescriptor::TRAILER_LENGTH);
+    let buf = AtomicAlignedBuffer::new(cap + RingBufferDescriptor::TRAILER_LENGTH);
     let rb = OneToOneRingBuffer::new(buf).unwrap();
 
     // Write 8 bytes (aligned 16), then try_claim + commit 8 bytes (aligned 16).
@@ -81,7 +81,7 @@ fn test_one_to_one_ring_buffer_wrap_claim_controlled_read_and_panic() {
 #[test]
 fn test_many_to_one_ring_buffer_unblock_and_zeroing() {
     let cap = 64usize;
-    let buf = AlignedBuffer::new(cap + RingBufferDescriptor::TRAILER_LENGTH);
+    let buf = AtomicAlignedBuffer::new(cap + RingBufferDescriptor::TRAILER_LENGTH);
     let rb = ManyToOneRingBuffer::new(buf).unwrap();
 
     // 1. Unblock uncommitted negative length claim.
@@ -101,17 +101,16 @@ fn test_many_to_one_ring_buffer_unblock_and_zeroing() {
     rb.buffer().set_memory_at(base, 16, 0);
     assert!(rb.unblock());
     let mut types = Vec::new();
-    assert_eq!(
-        rb.read_fn(|msg_type, _, _, _| types.push(msg_type), 10),
-        1
-    );
+    assert_eq!(rb.read_fn(|msg_type, _, _, _| types.push(msg_type), 10), 1);
     assert_eq!(types, vec![12]);
     // ManyToOneRingBuffer zeros freed slots before updating head.
-    assert_eq!(rb.buffer().get_i64(base), 0);
+    assert_eq!(rb.buffer().get_i64_plain(base), 0);
 
     // 3. Wrap with insufficient room still pads end and returns INSUFFICIENT_CAPACITY.
-    let rb2 = ManyToOneRingBuffer::new(AlignedBuffer::new(64 + RingBufferDescriptor::TRAILER_LENGTH))
-        .unwrap();
+    let rb2 = ManyToOneRingBuffer::new(AtomicAlignedBuffer::new(
+        64 + RingBufferDescriptor::TRAILER_LENGTH,
+    ))
+    .unwrap();
     for _ in 0..3 {
         assert!(rb2.write(1, &[0u8; 8]).unwrap()); // 3 * 16 = 48 bytes
     }
@@ -125,7 +124,7 @@ fn test_many_to_one_ring_buffer_unblock_and_zeroing() {
 #[test]
 fn test_broadcast_wrap_lapping_and_copy_receiver() {
     let cap = 64usize;
-    let buf = AlignedBuffer::new(cap + BroadcastBufferDescriptor::TRAILER_LENGTH);
+    let buf = AtomicAlignedBuffer::new(cap + BroadcastBufferDescriptor::TRAILER_LENGTH);
     // SAFETY: `buf` lives inside `tx` / test scope and outlives `rx`.
     let view = unsafe { buf.as_unsafe_buffer() };
     let mut tx = BroadcastTransmitter::new(buf).unwrap();
@@ -154,16 +153,12 @@ fn test_broadcast_wrap_lapping_and_copy_receiver() {
 
     // Expandable scratch buffer test
     let rx2 = BroadcastReceiver::new(view).unwrap();
-    let mut exp_copy = CopyBroadcastReceiver::with_scratch(
-        rx2,
-        ExpandableArrayBuffer::with_capacity(2),
-    );
+    let mut exp_copy =
+        CopyBroadcastReceiver::with_scratch(rx2, ExpandableArrayBuffer::with_capacity(2));
     tx.transmit(3, b"12345678").unwrap();
     let mut got_len = 0usize;
     assert_eq!(
-        exp_copy
-            .receive_fn(|_, _, _, len| got_len = len)
-            .unwrap(),
+        exp_copy.receive_fn(|_, _, _, len| got_len = len).unwrap(),
         1
     );
     assert_eq!(got_len, 8);
@@ -173,7 +168,7 @@ fn test_broadcast_wrap_lapping_and_copy_receiver() {
 fn test_distinct_error_log_and_logging_handler() {
     let clock = CachedEpochClock::new();
     clock.update(100);
-    let buf = AlignedBuffer::new(128);
+    let buf = AtomicAlignedBuffer::new(128);
     let log = DistinctErrorLog::with_clock(buf, &clock).unwrap();
 
     assert!(log.record_message("errA"));
@@ -193,7 +188,12 @@ fn test_distinct_error_log_and_logging_handler() {
     // Exact arg order (count, first, last, text) & inclusive since_timestamp.
     let mut all = Vec::new();
     assert_eq!(
-        ErrorLogReader::read(log.buffer(), 200, |c, f, l, t| all.push((c, f, l, t.to_string()))),
+        ErrorLogReader::read(log.buffer(), 200, |c, f, l, t| all.push((
+            c,
+            f,
+            l,
+            t.to_string()
+        ))),
         2
     );
     assert_eq!(all[0], (2, 100, 200, "errA".to_string()));
@@ -212,7 +212,8 @@ fn test_distinct_error_log_and_logging_handler() {
     }
     use agrona::error::ErrorHandler;
     let handler = LoggingErrorHandler::with_overflow_writer(
-        DistinctErrorLog::with_clock(AlignedBuffer::new(32), SystemEpochClock::INSTANCE).unwrap(),
+        DistinctErrorLog::with_clock(AtomicAlignedBuffer::new(32), SystemEpochClock::INSTANCE)
+            .unwrap(),
         Box::new(SharedWriter(Arc::clone(&overflow))),
     );
     let sample_err = std::io::Error::other("too long for 32 byte buffer!");
@@ -225,8 +226,8 @@ fn test_distinct_error_log_and_logging_handler() {
 
 #[test]
 fn test_counters_positions_and_status_indicators() {
-    let values = AlignedBuffer::new(128 * 4);
-    let meta = AlignedBuffer::new(512 * 4);
+    let values = AtomicAlignedBuffer::new(128 * 4);
+    let meta = AtomicAlignedBuffer::new(512 * 4);
     let clock = CachedEpochClock::new();
     clock.update(1_000);
 
@@ -379,10 +380,13 @@ fn test_clocks_idle_strategies_snowflake_affinity_and_agents() {
     let eh: Arc<dyn agrona::error::ErrorHandler> = Arc::new(FnErrorHandler::new(move |_| {
         errs_c.fetch_add(1, Ordering::Relaxed);
     }));
-    let c_buf = AlignedBuffer::new(128);
+    let c_buf = AtomicAlignedBuffer::new(128);
     // SAFETY: `c_buf` outlives `counter`.
     let counter = Arc::new(AtomicCounter::new(unsafe { c_buf.as_unsafe_buffer() }, 0).unwrap());
-    let counted_eh = Arc::new(CountedErrorHandler::new(Arc::clone(&eh), Arc::clone(&counter)));
+    let counted_eh = Arc::new(CountedErrorHandler::new(
+        Arc::clone(&eh),
+        Arc::clone(&counter),
+    ));
 
     struct TermAgent;
     impl Agent for TermAgent {
@@ -416,13 +420,9 @@ fn test_clocks_idle_strategies_snowflake_affinity_and_agents() {
             "runner-test"
         }
     }
-    let runner = AgentRunner::start_on_thread(
-        HookAgent(flag_c),
-        NoOpIdleStrategy,
-        Arc::clone(&eh),
-        None,
-    )
-    .unwrap();
+    let runner =
+        AgentRunner::start_on_thread(HookAgent(flag_c), NoOpIdleStrategy, Arc::clone(&eh), None)
+            .unwrap();
     runner.close();
     assert!(runner.is_closed());
     assert!(!closed_inside_on_close.load(Ordering::SeqCst));
@@ -469,7 +469,7 @@ fn test_error_log_counters_ring_alignment_and_agent_close_barrier() {
     // 1. DistinctErrorLog dedup across record / record_message / record_with_key + small & large reader records
     let clock = CachedEpochClock::new();
     clock.update(10);
-    let log = DistinctErrorLog::with_clock(AlignedBuffer::new(4096), &clock).unwrap();
+    let log = DistinctErrorLog::with_clock(AtomicAlignedBuffer::new(4096), &clock).unwrap();
 
     assert!(log.record_message("small-msg"));
     clock.update(20);
@@ -499,8 +499,8 @@ fn test_error_log_counters_ring_alignment_and_agent_close_barrier() {
     assert_eq!((read_back[2].1, read_back[2].2), (50, 60));
 
     // 2. CountersManager 380B UTF-8 char-boundary truncation & ASCII charset for_each*
-    let values_u = AlignedBuffer::new(128 * 2);
-    let meta_u = AlignedBuffer::new(512 * 2);
+    let values_u = AtomicAlignedBuffer::new(128 * 2);
+    let meta_u = AtomicAlignedBuffer::new(512 * 2);
     let mut utf8_mgr =
         CountersManager::with_clock(meta_u, values_u, CounterCharset::Utf8, &clock, 100).unwrap();
     // 379 ASCII bytes + 1 two-byte UTF-8 char ('é' = 2B) => 381B -> truncated cleanly at char boundary 379.
@@ -513,10 +513,13 @@ fn test_error_log_counters_ring_alignment_and_agent_close_barrier() {
     let mut append_suffix = "b".repeat(375);
     append_suffix.push('é'); // 375 + 2 + 4 = 381 -> cap 376 => truncated at 375
     utf8_mgr.append_to_label(cid2, &append_suffix).unwrap();
-    assert_eq!(utf8_mgr.reader().get_counter_label(cid2).unwrap().len(), 379);
+    assert_eq!(
+        utf8_mgr.reader().get_counter_label(cid2).unwrap().len(),
+        379
+    );
 
-    let values_a = AlignedBuffer::new(128 * 2);
-    let meta_a = AlignedBuffer::new(512 * 2);
+    let values_a = AtomicAlignedBuffer::new(128 * 2);
+    let meta_a = AtomicAlignedBuffer::new(512 * 2);
     let mut ascii_mgr =
         CountersManager::with_clock(meta_a, values_a, CounterCharset::Ascii, &clock, 100).unwrap();
     let aid = ascii_mgr.allocate_with_type(77, "cpu-é").unwrap();
@@ -544,17 +547,31 @@ fn test_error_log_counters_ring_alignment_and_agent_close_barrier() {
     assert_eq!(seen_meta, vec![(aid, 77, b'k', "cpu-?".to_string())]);
 
     // 3. Unaligned ring buffer commit(9) / abort(9) rejected cleanly without UB
-    let spsc_rb =
-        OneToOneRingBuffer::new(AlignedBuffer::new(64 + RingBufferDescriptor::TRAILER_LENGTH))
-            .unwrap();
-    assert!(matches!(spsc_rb.commit(9), Err(AgronaError::InvalidArgument(_))));
-    assert!(matches!(spsc_rb.abort(9), Err(AgronaError::InvalidArgument(_))));
+    let spsc_rb = OneToOneRingBuffer::new(AtomicAlignedBuffer::new(
+        64 + RingBufferDescriptor::TRAILER_LENGTH,
+    ))
+    .unwrap();
+    assert!(matches!(
+        spsc_rb.commit(9),
+        Err(AgronaError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        spsc_rb.abort(9),
+        Err(AgronaError::InvalidArgument(_))
+    ));
 
-    let mpsc_rb =
-        ManyToOneRingBuffer::new(AlignedBuffer::new(64 + RingBufferDescriptor::TRAILER_LENGTH))
-            .unwrap();
-    assert!(matches!(mpsc_rb.commit(9), Err(AgronaError::InvalidArgument(_))));
-    assert!(matches!(mpsc_rb.abort(9), Err(AgronaError::InvalidArgument(_))));
+    let mpsc_rb = ManyToOneRingBuffer::new(AtomicAlignedBuffer::new(
+        64 + RingBufferDescriptor::TRAILER_LENGTH,
+    ))
+    .unwrap();
+    assert!(matches!(
+        mpsc_rb.commit(9),
+        Err(AgronaError::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        mpsc_rb.abort(9),
+        Err(AgronaError::InvalidArgument(_))
+    ));
 
     // 4. AgentRunner commit #413: is_closed() stays false while inside on_close()
     let enter_close = Arc::new(Barrier::new(2));
@@ -628,7 +645,10 @@ fn test_phase5_queues_agent_runner_and_error_log() {
         mpsc.offer(i).unwrap();
     }
     let mut mpsc_drained = Vec::new();
-    assert_eq!(unsafe { mpsc.drain_unchecked(|v| mpsc_drained.push(v), 3) }, 3);
+    assert_eq!(
+        unsafe { mpsc.drain_unchecked(|v| mpsc_drained.push(v), 3) },
+        3
+    );
     assert_eq!(mpsc_drained, vec![0, 1, 2]);
     assert_eq!(mpsc.poll(), Some(3));
 
@@ -652,7 +672,7 @@ fn test_phase5_queues_agent_runner_and_error_log() {
     let clock = Arc::new(CachedEpochClock::new());
     clock.update(500);
     let err_log = DistinctErrorLog::with_clock_and_charset(
-        AlignedBuffer::new(2048),
+        AtomicAlignedBuffer::new(2048),
         Arc::clone(&clock),
         ErrorCharset::Ascii,
     )
@@ -672,7 +692,8 @@ fn test_phase5_queues_agent_runner_and_error_log() {
     struct VecConsumer<'a>(&'a mut Vec<(i32, i64, i64, String)>);
     impl ErrorConsumer for VecConsumer<'_> {
         fn accept(&mut self, count: i32, first_ts: i64, last_ts: i64, encoded_error: &str) {
-            self.0.push((count, first_ts, last_ts, encoded_error.to_string()));
+            self.0
+                .push((count, first_ts, last_ts, encoded_error.to_string()));
         }
     }
     let mut vc_out = Vec::new();
@@ -696,7 +717,8 @@ fn test_phase5_queues_agent_runner_and_error_log() {
         }
     }
     let eh = Arc::new(FnErrorHandler::new(|_| {}));
-    let panic_runner = AgentRunner::start_on_thread(PanicCloseAgent, NoOpIdleStrategy, eh.clone(), None).unwrap();
+    let panic_runner =
+        AgentRunner::start_on_thread(PanicCloseAgent, NoOpIdleStrategy, eh.clone(), None).unwrap();
     panic_runner.close();
     assert!(panic_runner.is_closed());
 
@@ -748,8 +770,12 @@ fn test_aeron_enablers_cnc_slice_claim_guard_broadcast_and_counters() {
     let ring_buf = BufferSlice::new(Arc::clone(&mapped), 0, ring_len).unwrap();
     let bcast_buf = BufferSlice::new(Arc::clone(&mapped), ring_len, bcast_len).unwrap();
     let meta_buf = BufferSlice::new(Arc::clone(&mapped), ring_len + bcast_len, meta_len).unwrap();
-    let vals_buf =
-        BufferSlice::new(Arc::clone(&mapped), ring_len + bcast_len + meta_len, vals_len).unwrap();
+    let vals_buf = BufferSlice::new(
+        Arc::clone(&mapped),
+        ring_len + bcast_len + meta_len,
+        vals_len,
+    )
+    .unwrap();
     let err_buf = BufferSlice::new(
         Arc::clone(&mapped),
         ring_len + bcast_len + meta_len + vals_len,
@@ -764,7 +790,10 @@ fn test_aeron_enablers_cnc_slice_claim_guard_broadcast_and_counters() {
         claim.set_memory(0, 16, 0xEE).unwrap();
         // Dropped without commit -> auto-aborts cleanly!
     }
-    assert_eq!(spsc.read_fn(|_, _, _, _| panic!("unexpected committed msg"), 8), 0);
+    assert_eq!(
+        spsc.read_fn(|_, _, _, _| panic!("unexpected committed msg"), 8),
+        0
+    );
 
     let claim = spsc.try_claim_guard(10, 8).unwrap().unwrap();
     assert_eq!(claim.len(), 8);
@@ -779,14 +808,21 @@ fn test_aeron_enablers_cnc_slice_claim_guard_broadcast_and_counters() {
     );
     assert_eq!(seen_ring, vec![(10, b"cmd-ok!!".to_vec())]);
 
-    let mpsc = ManyToOneRingBuffer::new(AlignedBuffer::new(ring_len)).unwrap();
+    let mpsc = ManyToOneRingBuffer::new(AtomicAlignedBuffer::new(ring_len)).unwrap();
     let mpsc_abort = mpsc.try_claim_guard(2, 4).unwrap().unwrap();
     mpsc_abort.abort().unwrap();
     let mpsc_commit = mpsc.try_claim_guard(3, 4).unwrap().unwrap();
     mpsc_commit.put_bytes(0, b"mpsc").unwrap();
     mpsc_commit.commit().unwrap();
     let mut mpsc_seen = 0usize;
-    mpsc.read_fn(|ty, _, _, len| if ty == 3 { mpsc_seen += len }, 4);
+    mpsc.read_fn(
+        |ty, _, _, len| {
+            if ty == 3 {
+                mpsc_seen += len
+            }
+        },
+        4,
+    );
     assert_eq!(mpsc_seen, 4);
 
     // 3. Zero-copy BroadcastTransmitter::transmit_with
@@ -820,7 +856,10 @@ fn test_aeron_enablers_cnc_slice_claim_guard_broadcast_and_counters() {
         .for_each_with_type_id(101, |id, _key, lbl| matched.push((id, lbl.to_string())));
     assert_eq!(
         matched,
-        vec![(p0.id(), "pub-lmt".to_string()), (p2.id(), "snd-pos".to_string())]
+        vec![
+            (p0.id(), "pub-lmt".to_string()),
+            (p2.id(), "snd-pos".to_string())
+        ]
     );
     assert_eq!(
         mgr.reader()

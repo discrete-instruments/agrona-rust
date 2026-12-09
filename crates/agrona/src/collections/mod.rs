@@ -29,15 +29,16 @@ pub use obj2prim_counter::Object2PrimCounterMap;
 pub use obj2prim_map::{Object2PrimHashMap, Object2PrimIter};
 pub use obj_set::{ObjectHashSet, ObjectHashSetIntoIter, ObjectHashSetIter};
 pub use prim2obj_map::{
-    Prim2ObjectEntry, Prim2ObjectHashMap, Prim2ObjectIntoIter, Prim2ObjectIter,
-    Prim2ObjectIterMut, Prim2ObjectOccupiedEntry, Prim2ObjectVacantEntry,
+    Prim2ObjectEntry, Prim2ObjectHashMap, Prim2ObjectIntoIter, Prim2ObjectIter, Prim2ObjectIterMut,
+    Prim2ObjectOccupiedEntry, Prim2ObjectVacantEntry,
 };
 pub use prim2prim_counter::Prim2PrimCounterMap;
 pub use prim2prim_map::{Prim2PrimHashMap, Prim2PrimIter};
 pub use prim_set::{PrimHashSetIter, PrimitiveHashSet};
 
-use alloc::{format, vec::Vec};
+use alloc::{boxed::Box, format, vec::Vec};
 use core::hash::Hash;
+use core::mem::MaybeUninit;
 #[cfg(feature = "std")]
 use std::collections::HashMap;
 
@@ -203,7 +204,29 @@ pub(crate) fn ceil_nonneg_usize(x: f64) -> usize {
         return 0;
     }
     let t = x as usize;
-    if (t as f64) < x { t + 1 } else { t }
+    if (t as f64) < x {
+        t.saturating_add(1)
+    } else {
+        t
+    }
+}
+
+#[inline]
+pub(crate) fn alloc_uninit_slice<T>(cap: usize) -> Box<[MaybeUninit<T>]> {
+    let mut v = Vec::with_capacity(cap);
+    // SAFETY: `MaybeUninit<T>` requires no initialization.
+    unsafe { v.set_len(cap) };
+    v.into_boxed_slice()
+}
+
+#[inline]
+pub(crate) fn table_capacity_for(needed: usize, load_factor: f32, min_cap: usize) -> Option<usize> {
+    let ideal = ceil_nonneg_usize((needed as f64) / (load_factor as f64));
+    let mut cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(min_cap))?;
+    while ((cap as f32 * load_factor) as usize).max(1) < needed {
+        cap = cap.checked_shl(1)?;
+    }
+    Some(cap)
 }
 
 pub struct ArrayUtil;
@@ -269,7 +292,7 @@ impl CollectionUtil {
     pub fn sum<T, F: FnMut(&T) -> i32>(items: &[T], mut mapper: F) -> i32 {
         let mut total = 0i32;
         for item in items {
-            total += mapper(item);
+            total = total.wrapping_add(mapper(item));
         }
         total
     }
@@ -313,159 +336,89 @@ impl MutableBoolean {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MutableInteger {
-    pub value: i32,
+macro_rules! impl_mutable_num {
+    ($name:ident, $ty:ty) => {
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $name {
+            pub value: $ty,
+        }
+
+        impl $name {
+            #[inline]
+            pub const fn new(value: $ty) -> Self {
+                Self { value }
+            }
+
+            #[inline]
+            pub const fn get(&self) -> $ty {
+                self.value
+            }
+
+            #[inline]
+            pub fn set(&mut self, value: $ty) {
+                self.value = value;
+            }
+
+            #[inline]
+            pub fn set_and_get(&mut self, value: $ty) -> $ty {
+                self.value = value;
+                value
+            }
+
+            #[inline]
+            pub fn increment(&mut self) {
+                self.value = self.value.wrapping_add(1);
+            }
+
+            #[inline]
+            pub fn increment_and_get(&mut self) -> $ty {
+                self.value = self.value.wrapping_add(1);
+                self.value
+            }
+
+            #[inline]
+            pub fn get_and_increment(&mut self) -> $ty {
+                let old = self.value;
+                self.value = old.wrapping_add(1);
+                old
+            }
+
+            #[inline]
+            pub fn decrement(&mut self) {
+                self.value = self.value.wrapping_sub(1);
+            }
+
+            #[inline]
+            pub fn decrement_and_get(&mut self) -> $ty {
+                self.value = self.value.wrapping_sub(1);
+                self.value
+            }
+
+            #[inline]
+            pub fn get_and_decrement(&mut self) -> $ty {
+                let old = self.value;
+                self.value = old.wrapping_sub(1);
+                old
+            }
+
+            #[inline]
+            pub fn add_and_get(&mut self, amount: $ty) -> $ty {
+                self.value = self.value.wrapping_add(amount);
+                self.value
+            }
+
+            #[inline]
+            pub fn get_and_add(&mut self, amount: $ty) -> $ty {
+                let old = self.value;
+                self.value = old.wrapping_add(amount);
+                old
+            }
+        }
+    };
 }
 
-impl MutableInteger {
-    #[inline]
-    pub const fn new(value: i32) -> Self {
-        Self { value }
-    }
-
-    #[inline]
-    pub const fn get(&self) -> i32 {
-        self.value
-    }
-
-    #[inline]
-    pub fn set(&mut self, value: i32) {
-        self.value = value;
-    }
-
-    #[inline]
-    pub fn set_and_get(&mut self, value: i32) -> i32 {
-        self.value = value;
-        value
-    }
-
-    #[inline]
-    pub fn increment(&mut self) {
-        self.value = self.value.wrapping_add(1);
-    }
-
-    #[inline]
-    pub fn increment_and_get(&mut self) -> i32 {
-        self.value = self.value.wrapping_add(1);
-        self.value
-    }
-
-    #[inline]
-    pub fn get_and_increment(&mut self) -> i32 {
-        let old = self.value;
-        self.value = old.wrapping_add(1);
-        old
-    }
-
-    #[inline]
-    pub fn decrement(&mut self) {
-        self.value = self.value.wrapping_sub(1);
-    }
-
-    #[inline]
-    pub fn decrement_and_get(&mut self) -> i32 {
-        self.value = self.value.wrapping_sub(1);
-        self.value
-    }
-
-    #[inline]
-    pub fn get_and_decrement(&mut self) -> i32 {
-        let old = self.value;
-        self.value = old.wrapping_sub(1);
-        old
-    }
-
-    #[inline]
-    pub fn add_and_get(&mut self, amount: i32) -> i32 {
-        self.value = self.value.wrapping_add(amount);
-        self.value
-    }
-
-    #[inline]
-    pub fn get_and_add(&mut self, amount: i32) -> i32 {
-        let old = self.value;
-        self.value = old.wrapping_add(amount);
-        old
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct MutableLong {
-    pub value: i64,
-}
-
-impl MutableLong {
-    #[inline]
-    pub const fn new(value: i64) -> Self {
-        Self { value }
-    }
-
-    #[inline]
-    pub const fn get(&self) -> i64 {
-        self.value
-    }
-
-    #[inline]
-    pub fn set(&mut self, value: i64) {
-        self.value = value;
-    }
-
-    #[inline]
-    pub fn set_and_get(&mut self, value: i64) -> i64 {
-        self.value = value;
-        value
-    }
-
-    #[inline]
-    pub fn increment(&mut self) {
-        self.value = self.value.wrapping_add(1);
-    }
-
-    #[inline]
-    pub fn increment_and_get(&mut self) -> i64 {
-        self.value = self.value.wrapping_add(1);
-        self.value
-    }
-
-    #[inline]
-    pub fn get_and_increment(&mut self) -> i64 {
-        let old = self.value;
-        self.value = old.wrapping_add(1);
-        old
-    }
-
-    #[inline]
-    pub fn decrement(&mut self) {
-        self.value = self.value.wrapping_sub(1);
-    }
-
-    #[inline]
-    pub fn decrement_and_get(&mut self) -> i64 {
-        self.value = self.value.wrapping_sub(1);
-        self.value
-    }
-
-    #[inline]
-    pub fn get_and_decrement(&mut self) -> i64 {
-        let old = self.value;
-        self.value = old.wrapping_sub(1);
-        old
-    }
-
-    #[inline]
-    pub fn add_and_get(&mut self, amount: i64) -> i64 {
-        self.value = self.value.wrapping_add(amount);
-        self.value
-    }
-
-    #[inline]
-    pub fn get_and_add(&mut self, amount: i64) -> i64 {
-        let old = self.value;
-        self.value = old.wrapping_add(amount);
-        old
-    }
-}
+impl_mutable_num!(MutableInteger, i32);
+impl_mutable_num!(MutableLong, i64);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MutableReference<T> {

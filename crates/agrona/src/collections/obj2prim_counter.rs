@@ -1,13 +1,16 @@
-use alloc::alloc::{alloc_zeroed, Layout};
-use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec};
+use core::alloc::Layout;
 use core::borrow::Borrow;
 use core::fmt;
 use core::hash::Hash;
+use core::iter::FusedIterator;
 use core::mem::MaybeUninit;
 
 use crate::bit_util::BitUtil;
 use crate::collections::hashing::{Hashing, DEFAULT_LOAD_FACTOR};
-use crate::collections::{validate_load_factor, PrimitiveInt};
+use crate::collections::{
+    alloc_uninit_slice, table_capacity_for, validate_load_factor, PrimitiveInt,
+};
 use crate::error::AgronaError;
 
 /// Open-addressing counter map with owned `K` keys and primitive counter values
@@ -43,32 +46,23 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
             initial_capacity.max(Self::MIN_CAPACITY),
         )
         .ok_or_else(|| AgronaError::InvalidArgument("initial_capacity overflow".to_string()))?;
+        Self::validate_layouts(cap)?;
 
         Ok(Self {
-            keys: Self::alloc_uninit_keys(cap),
-            values: Self::alloc_values(cap, initial_value),
+            keys: alloc_uninit_slice(cap),
+            values: vec![initial_value; cap].into_boxed_slice(),
             load_factor,
             initial_value,
-            resize_threshold: (cap as f32 * load_factor) as usize,
+            resize_threshold: ((cap as f32 * load_factor) as usize).max(1),
             size: 0,
         })
     }
 
-    fn alloc_uninit_keys(cap: usize) -> Box<[MaybeUninit<K>]> {
-        let mut v = Vec::with_capacity(cap);
-        unsafe { v.set_len(cap) };
-        v.into_boxed_slice()
-    }
-
-    fn alloc_values(cap: usize, initial_value: V) -> Box<[V]> {
-        if initial_value == V::ZERO {
-            let layout = Layout::array::<V>(cap).expect("counter map values layout overflow");
-            let ptr = unsafe { alloc_zeroed(layout) as *mut V };
-            assert!(!ptr.is_null(), "OOM allocating Object2PrimCounterMap");
-            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, cap)) }
-        } else {
-            vec![initial_value; cap].into_boxed_slice()
-        }
+    fn validate_layouts(cap: usize) -> Result<(), AgronaError> {
+        Layout::array::<MaybeUninit<K>>(cap)
+            .and_then(|_| Layout::array::<V>(cap))
+            .map_err(|_| AgronaError::InvalidArgument("capacity layout overflow".to_string()))?;
+        Ok(())
     }
 
     #[inline]
@@ -97,23 +91,52 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
     }
 
     #[inline]
-    fn find_slot<Q>(&self, key: &Q) -> (usize, bool)
+    fn find_slot_hash<Q>(&self, key: &Q) -> (usize, bool, u64)
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let mask = self.mask();
-        let mut index = Hashing::hash_object_masked(key, mask);
+        let hash = Hashing::hash_object_u64(key);
+        let (mut index, _) = Hashing::slot_and_tag_from_u64(hash, mask);
         loop {
             // SAFETY: `index` is masked to `values.len() - 1`.
             if unsafe { *self.values.get_unchecked(index) } == self.initial_value {
-                return (index, false);
+                return (index, false, hash);
             }
             if unsafe { self.keys.get_unchecked(index).assume_init_ref() }.borrow() == key {
-                return (index, true);
+                return (index, true, hash);
             }
             index = (index + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn find_slot<Q>(&self, key: &Q) -> (usize, bool)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (idx, found, _) = self.find_slot_hash(key);
+        (idx, found)
+    }
+
+    #[inline]
+    fn insert_vacant(&mut self, mut idx: usize, hash: u64, key: K, value: V) {
+        if self.size + 1 > self.resize_threshold {
+            self.increase_capacity();
+            let mask = self.mask();
+            let (mut dst, _) = Hashing::slot_and_tag_from_u64(hash, mask);
+            while unsafe { *self.values.get_unchecked(dst) } != self.initial_value {
+                dst = (dst + 1) & mask;
+            }
+            idx = dst;
+        }
+        unsafe {
+            self.keys.get_unchecked_mut(idx).write(key);
+            *self.values.get_unchecked_mut(idx) = value;
+        }
+        self.size += 1;
     }
 
     #[inline]
@@ -140,7 +163,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
     }
 
     pub fn contains_value(&self, value: V) -> bool {
-        value != self.initial_value && self.values.contains(&value)
+        self.size != 0 && value != self.initial_value && self.values.contains(&value)
     }
 
     pub fn put(&mut self, key: K, value: V) -> V {
@@ -148,21 +171,13 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
             value != self.initial_value,
             "cannot accept initial_value as a mapped value"
         );
-        let (mut idx, found) = self.find_slot(&key);
+        let (idx, found, hash) = self.find_slot_hash(&key);
         if found {
             let old = unsafe { *self.values.get_unchecked(idx) };
             unsafe { *self.values.get_unchecked_mut(idx) = value };
             old
         } else {
-            if self.size + 1 > self.resize_threshold {
-                self.increase_capacity();
-                idx = self.find_slot(&key).0;
-            }
-            unsafe {
-                self.keys.get_unchecked_mut(idx).write(key);
-                *self.values.get_unchecked_mut(idx) = value;
-            }
-            self.size += 1;
+            self.insert_vacant(idx, hash, key, value);
             self.initial_value
         }
     }
@@ -197,18 +212,10 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
         if amount == V::ZERO {
             return self.get(&key);
         }
-        let (mut idx, found) = self.find_slot(&key);
+        let (idx, found, hash) = self.find_slot_hash(&key);
         if !found {
             let new_val = self.initial_value.wrapping_add_prim(amount);
-            if self.size + 1 > self.resize_threshold {
-                self.increase_capacity();
-                idx = self.find_slot(&key).0;
-            }
-            unsafe {
-                self.keys.get_unchecked_mut(idx).write(key);
-                *self.values.get_unchecked_mut(idx) = new_val;
-            }
-            self.size += 1;
+            self.insert_vacant(idx, hash, key, new_val);
             self.initial_value
         } else {
             let old_val = unsafe { *self.values.get_unchecked(idx) };
@@ -254,7 +261,7 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
             if v == self.initial_value {
                 break;
             }
-            let hash = Hashing::hash_object_masked(
+            let (hash, _) = Hashing::hash_object_slot_and_tag(
                 unsafe { self.keys.get_unchecked(index).assume_init_ref() },
                 mask,
             );
@@ -274,12 +281,20 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
         if self.size == 0 {
             return;
         }
+        if !core::mem::needs_drop::<K>() {
+            self.values.fill(self.initial_value);
+            self.size = 0;
+            return;
+        }
         for i in 0..self.values.len() {
             if self.values[i] != self.initial_value {
                 self.values[i] = self.initial_value;
                 self.size -= 1;
                 let k = unsafe { self.keys[i].assume_init_read() };
                 drop(k);
+                if self.size == 0 {
+                    break;
+                }
             }
         }
     }
@@ -287,14 +302,8 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
-            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
-                ideal.max(Self::MIN_CAPACITY),
-            )
-            .expect("capacity overflow");
-            while ((new_cap as f32 * self.load_factor) as usize) < needed {
-                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-            }
+            let new_cap = table_capacity_for(needed, self.load_factor, Self::MIN_CAPACITY)
+                .expect("capacity overflow");
             if new_cap > self.values.len() {
                 self.rehash(new_cap);
             }
@@ -302,12 +311,8 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = crate::collections::ceil_nonneg_usize((self.size as f64) / (self.load_factor as f64));
-        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
+        let new_cap = table_capacity_for(self.size, self.load_factor, Self::MIN_CAPACITY)
             .expect("capacity overflow");
-        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
-            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-        }
         if new_cap < self.values.len() {
             self.rehash(new_cap);
         }
@@ -321,39 +326,56 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
     }
 
     fn rehash(&mut self, new_capacity: usize) {
-        struct RehashGuard<K, V: PrimitiveInt> {
+        Self::validate_layouts(new_capacity).expect("capacity layout overflow");
+        struct RehashGuard<'a, K: Eq + Hash, V: PrimitiveInt> {
+            map: &'a mut Object2PrimCounterMap<K, V>,
             keys: Box<[MaybeUninit<K>]>,
             values: Box<[V]>,
-            initial_value: V,
+            done: bool,
         }
-        impl<K, V: PrimitiveInt> Drop for RehashGuard<K, V> {
+        impl<K: Eq + Hash, V: PrimitiveInt> Drop for RehashGuard<'_, K, V> {
             fn drop(&mut self) {
-                for i in 0..self.values.len() {
-                    if self.values[i] != self.initial_value {
-                        self.values[i] = self.initial_value;
-                        let k = unsafe { self.keys[i].assume_init_read() };
-                        drop(k);
+                if self.done {
+                    return;
+                }
+                let init = self.map.initial_value;
+                if core::mem::needs_drop::<K>() {
+                    for i in 0..self.values.len() {
+                        if self.values[i] != init {
+                            self.values[i] = init;
+                            let k = unsafe { self.keys[i].assume_init_read() };
+                            drop(k);
+                        }
                     }
+                    self.map.clear();
+                } else {
+                    self.map.values.fill(init);
+                    self.map.size = 0;
                 }
             }
         }
 
-        let mut guard = RehashGuard {
-            keys: Self::alloc_uninit_keys(new_capacity),
-            values: Self::alloc_values(new_capacity, self.initial_value),
-            initial_value: self.initial_value,
-        };
+        let keys = alloc_uninit_slice(new_capacity);
+        let values = vec![self.initial_value; new_capacity].into_boxed_slice();
         let mask = new_capacity - 1;
         let total_size = self.size;
+        let init = self.initial_value;
 
-        for i in 0..self.values.len() {
-            let v = self.values[i];
-            if v != self.initial_value {
-                let k = unsafe { self.keys[i].assume_init_read() };
-                self.values[i] = self.initial_value;
-                self.size -= 1;
-                let mut dst = Hashing::hash_object_masked(&k, mask);
-                while guard.values[dst] != self.initial_value {
+        let mut guard = RehashGuard {
+            map: self,
+            keys,
+            values,
+            done: false,
+        };
+
+        for i in 0..guard.map.values.len() {
+            let v = guard.map.values[i];
+            if v != init {
+                let k = unsafe { guard.map.keys[i].assume_init_read() };
+                guard.map.values[i] = init;
+                guard.map.size -= 1;
+                let (mut dst, _) = Hashing::hash_object_slot_and_tag(&k, mask);
+                while guard.values[dst] != init {
                     dst = (dst + 1) & mask;
                 }
                 guard.keys[dst].write(k);
@@ -361,13 +383,18 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
             }
         }
 
-        self.keys = core::mem::replace(&mut guard.keys, Box::new([]));
-        self.values = core::mem::replace(&mut guard.values, Box::new([]));
-        self.size = total_size;
-        self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
+        guard.map.keys = core::mem::replace(&mut guard.keys, Box::new([]));
+        guard.map.values = core::mem::replace(&mut guard.values, Box::new([]));
+        guard.map.size = total_size;
+        guard.map.resize_threshold =
+            ((new_capacity as f32 * guard.map.load_factor) as usize).max(1);
+        guard.done = true;
     }
 
     pub fn min_value(&self) -> Option<V> {
+        if self.size == 0 {
+            return None;
+        }
         let mut min: Option<V> = None;
         for &v in self.values.iter() {
             if v != self.initial_value {
@@ -381,6 +408,9 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
     }
 
     pub fn max_value(&self) -> Option<V> {
+        if self.size == 0 {
+            return None;
+        }
         let mut max: Option<V> = None;
         for &v in self.values.iter() {
             if v != self.initial_value {
@@ -394,16 +424,14 @@ impl<K: Eq + Hash, V: PrimitiveInt> Object2PrimCounterMap<K, V> {
     }
 
     #[inline]
-    pub fn iter(&self) -> impl Iterator<Item = (&K, V)> + '_ {
-        let init = self.initial_value;
-        (0..self.values.len()).filter_map(move |i| {
-            let v = self.values[i];
-            if v != init {
-                Some((unsafe { self.keys[i].assume_init_ref() }, v))
-            } else {
-                None
-            }
-        })
+    pub fn iter(&self) -> Object2PrimCounterIter<'_, K, V> {
+        Object2PrimCounterIter {
+            keys: &self.keys,
+            values: &self.values,
+            initial_value: self.initial_value,
+            index: 0,
+            remaining: self.size,
+        }
     }
 }
 
@@ -415,15 +443,16 @@ impl<K: Eq + Hash, V: PrimitiveInt> Default for Object2PrimCounterMap<K, V> {
 
 impl<K: Eq + Hash, V: PrimitiveInt> Drop for Object2PrimCounterMap<K, V> {
     fn drop(&mut self) {
-        self.clear();
+        if core::mem::needs_drop::<K>() {
+            self.clear();
+        }
     }
 }
 
 impl<K: Eq + Hash + Clone, V: PrimitiveInt> Clone for Object2PrimCounterMap<K, V> {
     fn clone(&self) -> Self {
-        let mut cloned =
-            Self::with_capacity(self.capacity(), self.load_factor, self.initial_value)
-                .expect("valid clone config");
+        let mut cloned = Self::with_capacity(self.capacity(), self.load_factor, self.initial_value)
+            .expect("valid clone config");
         for i in 0..self.values.len() {
             let v = self.values[i];
             if v != self.initial_value {
@@ -431,11 +460,51 @@ impl<K: Eq + Hash + Clone, V: PrimitiveInt> Clone for Object2PrimCounterMap<K, V
                 cloned.keys[i].write(k);
                 cloned.values[i] = v;
                 cloned.size += 1;
+                if cloned.size == self.size {
+                    break;
+                }
             }
         }
         cloned
     }
 }
+
+pub struct Object2PrimCounterIter<'a, K: Eq + Hash, V: PrimitiveInt> {
+    keys: &'a [MaybeUninit<K>],
+    values: &'a [V],
+    initial_value: V,
+    index: usize,
+    remaining: usize,
+}
+
+impl<'a, K: Eq + Hash, V: PrimitiveInt> Iterator for Object2PrimCounterIter<'a, K, V> {
+    type Item = (&'a K, V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        while self.index < self.values.len() {
+            let idx = self.index;
+            self.index += 1;
+            let v = self.values[idx];
+            if v != self.initial_value {
+                self.remaining -= 1;
+                return Some((unsafe { self.keys[idx].assume_init_ref() }, v));
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
+    }
+}
+
+impl<K: Eq + Hash, V: PrimitiveInt> ExactSizeIterator for Object2PrimCounterIter<'_, K, V> {}
+impl<K: Eq + Hash, V: PrimitiveInt> FusedIterator for Object2PrimCounterIter<'_, K, V> {}
 
 impl<K: Eq + Hash, V: PrimitiveInt> PartialEq for Object2PrimCounterMap<K, V> {
     fn eq(&self, other: &Self) -> bool {

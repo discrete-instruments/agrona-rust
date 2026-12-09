@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 use std::sync::Arc;
 
 use agrona::buffer::{
-    AlignedBuffer, AsciiSequenceView, ByteOrder, DirectBuffer, ExpandableArrayBuffer,
-    ExpandableDirectByteBuffer, ExpandableRingBuffer, MutableDirectBuffer, PrintBufferUtil,
-    UnsafeBuffer,
+    AlignedBuffer, AsciiSequenceView, AtomicAlignedBuffer, ByteOrder, DirectBuffer,
+    ExpandableArrayBuffer, ExpandableDirectByteBuffer, ExpandableRingBuffer, MutableDirectBuffer,
+    PrintBufferUtil, UnsafeBuffer,
 };
 use agrona::error::{AgronaError, CloseHelper, Closeable, FnErrorHandler};
 use agrona::generation::{
@@ -32,7 +32,11 @@ impl TempDirGuard {
     fn new(prefix: &str) -> Self {
         let mut p = std::env::temp_dir();
         let id = BitUtil::generate_randomised_id() as u32;
-        p.push(format!("agrona_rust_test_{prefix}_{}_{}", std::process::id(), id));
+        p.push(format!(
+            "agrona_rust_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -51,8 +55,14 @@ impl Drop for TempDirGuard {
 
 #[test]
 fn test_bit_util_strings_verify_close_and_hints() {
-    assert_eq!(BitUtil::find_next_positive_power_of_two_i32(i32::MIN), i32::MIN);
-    assert_eq!(BitUtil::find_next_positive_power_of_two_i64(1 << 62), 1 << 62);
+    assert_eq!(
+        BitUtil::find_next_positive_power_of_two_i32(i32::MIN),
+        i32::MIN
+    );
+    assert_eq!(
+        BitUtil::find_next_positive_power_of_two_i64(1 << 62),
+        1 << 62
+    );
     assert_eq!(
         BitUtil::find_next_positive_power_of_two_i64((1 << 62) + 1),
         i64::MIN
@@ -116,8 +126,14 @@ fn test_bit_util_strings_verify_close_and_hints() {
 #[test]
 fn test_ascii_encoding_and_buffer_strings() {
     // Commit #416: zero-padded overflow & valid zero-padded values.
-    assert_eq!(AsciiEncoding::parse_int_ascii(b"0000000000000000000").unwrap(), 0);
-    assert_eq!(AsciiEncoding::parse_int_ascii(b"-000000000002147483648").unwrap(), i32::MIN);
+    assert_eq!(
+        AsciiEncoding::parse_int_ascii(b"0000000000000000000").unwrap(),
+        0
+    );
+    assert_eq!(
+        AsciiEncoding::parse_int_ascii(b"-000000000002147483648").unwrap(),
+        i32::MIN
+    );
     assert!(AsciiEncoding::parse_int_ascii(b"-000000000002147483649").is_err());
     assert!(AsciiEncoding::parse_int_ascii(b"+42").is_err());
     assert!(AsciiEncoding::parse_int_ascii(b"-").is_err());
@@ -125,9 +141,7 @@ fn test_ascii_encoding_and_buffer_strings() {
         AsciiEncoding::parse_long_ascii(b"-0000000000000000009223372036854775808").unwrap(),
         i64::MIN
     );
-    assert!(
-        AsciiEncoding::parse_long_ascii(b"00000000000000000009223372036854775808").is_err()
-    );
+    assert!(AsciiEncoding::parse_long_ascii(b"00000000000000000009223372036854775808").is_err());
     assert_eq!(
         AsciiEncoding::parse_natural_int_ascii(b"2147483647").unwrap(),
         i32::MAX
@@ -234,8 +248,10 @@ fn test_print_buffer_util_netty_format() {
     assert_eq!(PrintBufferUtil::byte_to_hex_string_padded(0x0a), "0a");
     let dump = PrintBufferUtil::pretty_hex_dump(&buf);
     assert!(dump.starts_with("         +-------------------------------------------------+"));
-    assert!(dump.contains("|00000000| 48 65 6c 6c 6f 2c 20 41 67 72 6f 6e 61 21 00 7f |Hello, Agrona!..|"));
-    assert!(dump.contains("|00000010| 41 42                                           |AB              |"));
+    assert!(dump
+        .contains("|00000000| 48 65 6c 6c 6f 2c 20 41 67 72 6f 6e 61 21 00 7f |Hello, Agrona!..|"));
+    assert!(dump
+        .contains("|00000010| 41 42                                           |AB              |"));
 }
 
 #[test]
@@ -331,25 +347,36 @@ fn test_io_util_system_util_mark_file_console_generation_and_sbe() {
     // IoUtil mmap new, existing unaligned range, and NOFOLLOW_LINKS delete.
     let file_path = dir.path().join("mapped.dat");
     {
-        let mut mapped = IoUtil::map_new_file(&file_path, 8192, true).unwrap();
-        mapped.put_i64(4100, 0x1122_3344_5566_7788);
+        use agrona::buffer::AtomicBuffer;
+        let mapped = IoUtil::map_new_file(&file_path, 8192, true).unwrap();
+        mapped.put_i64_plain(4100, 0x1122_3344_5566_7788);
         mapped.flush(true).unwrap();
     }
     {
+        use agrona::buffer::AtomicBuffer;
         let sub = IoUtil::map_existing_file_range(&file_path, MapMode::ReadOnly, 4100, 8).unwrap();
-        assert_eq!(sub.get_i64(0), 0x1122_3344_5566_7788);
+        assert_eq!(sub.get_i64_plain(0), 0x1122_3344_5566_7788);
     }
 
     // SystemUtil size/duration & Java test properties files.
     assert_eq!(SystemUtil::parse_size("test", "4k").unwrap(), 4096);
-    assert_eq!(SystemUtil::parse_size("test", "2M").unwrap(), 2 * 1024 * 1024);
-    assert_eq!(SystemUtil::parse_size("test", "1G").unwrap(), 1024 * 1024 * 1024);
+    assert_eq!(
+        SystemUtil::parse_size("test", "2M").unwrap(),
+        2 * 1024 * 1024
+    );
+    assert_eq!(
+        SystemUtil::parse_size("test", "1G").unwrap(),
+        1024 * 1024 * 1024
+    );
     assert!(SystemUtil::parse_size("test", "9999999999999999g").is_err());
     assert_eq!(SystemUtil::format_size(0).unwrap(), "0");
     assert_eq!(SystemUtil::format_size(4096).unwrap(), "4k");
 
     assert_eq!(SystemUtil::parse_duration("d", "500us").unwrap(), 500_000);
-    assert_eq!(SystemUtil::parse_duration("d", "2s").unwrap(), 2_000_000_000);
+    assert_eq!(
+        SystemUtil::parse_duration("d", "2s").unwrap(),
+        2_000_000_000
+    );
     assert_eq!(
         SystemUtil::parse_duration("d", "9223372036854775807s").unwrap(),
         i64::MAX
@@ -423,7 +450,10 @@ fn test_io_util_system_util_mark_file_console_generation_and_sbe() {
     let gen_dst = dir.path().join("gen_dst");
     let mut pm = PackageOutputManager::new(&gen_src, "pkg").unwrap();
     pm.with_output("IntSample", |w| {
-        writeln!(w, "class IntSample {{\n    int x;\n    @DoNotSub int y;\n}}")
+        writeln!(
+            w,
+            "class IntSample {{\n    int x;\n    @DoNotSub int y;\n}}"
+        )
     })
     .unwrap();
     SpecialisationGenerator::specialise(
@@ -755,7 +785,7 @@ fn test_buffer_slice_atomic_bulk_le_and_mapped_vm_helpers() {
     use agrona::{MapMode, MemoryAdvice};
 
     // 1. BufferSlice bounds, sub-slicing, and read-only enforcement
-    let raw = Arc::new(AlignedBuffer::new(128));
+    let raw = Arc::new(AtomicAlignedBuffer::new(128));
     assert!(BufferSlice::new(Arc::clone(&raw), 100, 32).is_err());
     let outer = BufferSlice::new(Arc::clone(&raw), 16, 64).unwrap();
     assert_eq!(outer.offset(), 16);
@@ -771,7 +801,7 @@ fn test_buffer_slice_atomic_bulk_le_and_mapped_vm_helpers() {
     inner.get_bytes_relaxed(3, &mut read_back);
     assert_eq!(read_back, [0x5A; 19]);
 
-    let src_buf = AlignedBuffer::new(64);
+    let src_buf = AtomicAlignedBuffer::new(64);
     src_buf.put_bytes_relaxed(1, b"0123456789ABCDEFG");
     inner.put_buffer_relaxed(2, &src_buf, 1, 17);
     let mut dst_bytes = [0u8; 17];
@@ -806,8 +836,8 @@ fn test_buffer_slice_atomic_bulk_le_and_mapped_vm_helpers() {
     mapped.advise(MemoryAdvice::HugePage).unwrap();
     mapped.pre_touch();
     mapped.pre_touch_write();
-    assert_eq!(mapped.get_u8(0), 0xAB);
-    assert_eq!(mapped.get_u8(page_size * 2 - 1), 0xCD);
+    assert_eq!(mapped.get_u8_plain(0), 0xAB);
+    assert_eq!(mapped.get_u8_plain(page_size * 2 - 1), 0xCD);
     if mapped.lock_memory().is_ok() {
         mapped.unlock_memory().unwrap();
     }

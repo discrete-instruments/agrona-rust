@@ -1,11 +1,12 @@
-use alloc::alloc::{alloc_zeroed, dealloc, realloc, Layout};
-use core::cmp::Ordering;
-use core::hash::{Hash, Hasher};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc, realloc, Layout};
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::bit_util::CACHE_LINE_LENGTH;
-use crate::buffer::{compare_slices_signed, DirectBuffer, MutableDirectBuffer};
+use crate::buffer::{calculate_expansion, impl_buffer_cmp_hash, DirectBuffer, MutableDirectBuffer};
+
+#[repr(align(64))]
+struct Align64;
 
 /// Cache-line aligned expandable off-heap buffer growing by 1.5× matching
 /// `org.agrona.ExpandableDirectByteBuffer`, freeing old allocations immediately via RAII.
@@ -19,6 +20,9 @@ unsafe impl Send for ExpandableDirectByteBuffer {}
 unsafe impl Sync for ExpandableDirectByteBuffer {}
 
 impl ExpandableDirectByteBuffer {
+    #[cfg(target_pointer_width = "32")]
+    pub const MAX_BUFFER_LENGTH: usize = isize::MAX as usize - (CACHE_LINE_LENGTH - 1);
+    #[cfg(not(target_pointer_width = "32"))]
     pub const MAX_BUFFER_LENGTH: usize = i32::MAX as usize - 8;
     pub const INITIAL_CAPACITY: usize = 128;
     const ALIGNMENT: usize = CACHE_LINE_LENGTH;
@@ -30,10 +34,8 @@ impl ExpandableDirectByteBuffer {
 
     pub fn with_capacity(initial_capacity: usize) -> Self {
         if initial_capacity == 0 {
-            // SAFETY: `Self::ALIGNMENT` is 64 (non-zero).
-            let dangling = unsafe { NonNull::new_unchecked(Self::ALIGNMENT as *mut u8) };
             return Self {
-                ptr: dangling,
+                ptr: NonNull::<Align64>::dangling().cast(),
                 capacity: 0,
             };
         }
@@ -55,28 +57,14 @@ impl ExpandableDirectByteBuffer {
     #[cold]
     #[inline(never)]
     fn grow(&mut self, index: usize, length: usize) {
-        let required = index.checked_add(length).unwrap_or_else(|| {
-            panic!("index={index} + length={length} overflows capacity")
-        });
-        if required > Self::MAX_BUFFER_LENGTH {
-            panic!(
-                "index={index} length={length} exceeds MAX_BUFFER_LENGTH={}",
-                Self::MAX_BUFFER_LENGTH
-            );
-        }
-        let mut new_cap = self.capacity.max(2);
-        while new_cap < required {
-            new_cap = new_cap
-                .saturating_add(new_cap >> 1)
-                .min(Self::MAX_BUFFER_LENGTH);
-        }
+        let new_cap = calculate_expansion(self.capacity, index, length, Self::MAX_BUFFER_LENGTH);
+        let new_layout = Layout::from_size_align(new_cap, Self::ALIGNMENT).expect("valid layout");
         let new_ptr = if self.capacity == 0 {
-            let layout = Layout::from_size_align(new_cap, Self::ALIGNMENT).expect("valid layout");
-            unsafe { alloc_zeroed(layout) }
+            unsafe { alloc_zeroed(new_layout) }
         } else {
             let old_layout =
                 Layout::from_size_align(self.capacity, Self::ALIGNMENT).expect("valid layout");
-            let raw = unsafe { realloc(self.ptr.as_ptr(), old_layout, new_cap) };
+            let raw = unsafe { realloc(self.ptr.as_ptr(), old_layout, new_layout.size()) };
             if !raw.is_null() {
                 unsafe {
                     core::ptr::write_bytes(raw.add(self.capacity), 0, new_cap - self.capacity);
@@ -109,15 +97,24 @@ impl Drop for ExpandableDirectByteBuffer {
 
 impl Clone for ExpandableDirectByteBuffer {
     fn clone(&self) -> Self {
-        let mut copy = Self::with_capacity(self.capacity);
-        if self.capacity > 0 {
-            copy.as_mut_slice().copy_from_slice(self.as_slice());
+        if self.capacity == 0 {
+            return Self::with_capacity(0);
         }
-        copy
+        let layout = Layout::from_size_align(self.capacity, Self::ALIGNMENT).expect("valid layout");
+        let raw = unsafe { alloc(layout) };
+        let ptr = NonNull::new(raw).expect("OOM cloning ExpandableDirectByteBuffer");
+        // SAFETY: `ptr` is valid for `self.capacity` bytes and distinct from `self.ptr`.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), ptr.as_ptr(), self.capacity);
+        }
+        Self {
+            ptr,
+            capacity: self.capacity,
+        }
     }
 }
 
-impl DirectBuffer for ExpandableDirectByteBuffer {
+unsafe impl DirectBuffer for ExpandableDirectByteBuffer {
     #[inline]
     fn capacity(&self) -> usize {
         self.capacity
@@ -129,7 +126,7 @@ impl DirectBuffer for ExpandableDirectByteBuffer {
     }
 }
 
-impl MutableDirectBuffer for ExpandableDirectByteBuffer {
+unsafe impl MutableDirectBuffer for ExpandableDirectByteBuffer {
     #[inline]
     fn is_expandable(&self) -> bool {
         true
@@ -149,31 +146,7 @@ impl MutableDirectBuffer for ExpandableDirectByteBuffer {
     }
 }
 
-impl PartialEq for ExpandableDirectByteBuffer {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for ExpandableDirectByteBuffer {}
-
-impl PartialOrd for ExpandableDirectByteBuffer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ExpandableDirectByteBuffer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_slices_signed(self.as_slice(), other.as_slice())
-    }
-}
-
-impl Hash for ExpandableDirectByteBuffer {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
-    }
-}
+impl_buffer_cmp_hash!(ExpandableDirectByteBuffer);
 
 impl AsRef<[u8]> for ExpandableDirectByteBuffer {
     #[inline]

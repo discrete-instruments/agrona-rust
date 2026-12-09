@@ -1,6 +1,6 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
-use crate::buffer::{check_bounds_err, ByteOrder, DirectBuffer, MutableDirectBuffer, STR_HEADER_LEN};
+use crate::buffer::{check_bounds_err, ByteOrder, DirectBuffer, MutableDirectBuffer};
 use crate::error::AgronaError;
 
 /// `std::io::Read` and `std::io::Seek` adapter over a [`DirectBuffer`].
@@ -16,11 +16,7 @@ impl<'a, B: DirectBuffer + ?Sized> DirectBufferInputStream<'a, B> {
         Self::with_range(buffer, 0, buffer.capacity()).expect("valid full buffer range")
     }
 
-    pub fn with_range(
-        buffer: &'a B,
-        offset: usize,
-        length: usize,
-    ) -> Result<Self, AgronaError> {
+    pub fn with_range(buffer: &'a B, offset: usize, length: usize) -> Result<Self, AgronaError> {
         check_bounds_err(offset, length, buffer.capacity())?;
         Ok(Self {
             buffer,
@@ -89,12 +85,12 @@ impl<B: DirectBuffer + ?Sized> Read for DirectBufferInputStream<'_, B> {
 
 impl<B: DirectBuffer + ?Sized> Seek for DirectBufferInputStream<'_, B> {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        let target: i64 = match pos {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::Current(delta) => self.position as i64 + delta,
-            SeekFrom::End(delta) => self.length as i64 + delta,
+        let target: i128 = match pos {
+            SeekFrom::Start(n) => n as i128,
+            SeekFrom::Current(delta) => self.position as i128 + delta as i128,
+            SeekFrom::End(delta) => self.length as i128 + delta as i128,
         };
-        if target < 0 || target as usize > self.length {
+        if target < 0 || target > self.length as i128 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("seek position {target} out of bounds 0..={}", self.length),
@@ -109,6 +105,7 @@ impl<B: DirectBuffer + ?Sized> Seek for DirectBufferInputStream<'_, B> {
 /// [`ByteOrder::BigEndian`].
 pub struct DirectBufferDataInput<'a, B: DirectBuffer + ?Sized> {
     buffer: &'a B,
+    offset: usize,
     position: usize,
     limit: usize,
     byte_order: ByteOrder,
@@ -119,18 +116,25 @@ impl<'a, B: DirectBuffer + ?Sized> DirectBufferDataInput<'a, B> {
         Self::with_range(buffer, 0, buffer.capacity()).expect("valid full buffer range")
     }
 
-    pub fn with_range(
-        buffer: &'a B,
-        offset: usize,
-        length: usize,
-    ) -> Result<Self, AgronaError> {
+    pub fn with_range(buffer: &'a B, offset: usize, length: usize) -> Result<Self, AgronaError> {
         check_bounds_err(offset, length, buffer.capacity())?;
         Ok(Self {
             buffer,
+            offset,
             position: offset,
             limit: offset + length,
             byte_order: ByteOrder::BigEndian,
         })
+    }
+
+    #[inline]
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
+    #[inline]
+    pub fn position(&self) -> usize {
+        self.position - self.offset
     }
 
     #[inline]
@@ -176,7 +180,9 @@ impl<'a, B: DirectBuffer + ?Sized> DirectBufferDataInput<'a, B> {
             to_skip as isize
         } else {
             let back = n.unsigned_abs();
-            let actual = back.min(self.position);
+            let actual = back
+                .min(self.position - self.offset)
+                .min(isize::MAX as usize);
             self.position -= actual;
             -(actual as isize)
         }
@@ -324,7 +330,9 @@ impl<'a, B: DirectBuffer + ?Sized> DirectBufferDataInput<'a, B> {
         }
         let len = len as usize;
         self.ensure_remaining(len)?;
-        let s = self.buffer.get_string_without_length_ascii(self.position, len);
+        let s = self
+            .buffer
+            .get_string_without_length_ascii(self.position, len);
         self.position += len;
         Ok(s)
     }
@@ -455,8 +463,21 @@ impl<'a, B: MutableDirectBuffer + ?Sized> ExpandableDirectBufferOutputStream<'a,
 
 impl<B: MutableDirectBuffer + ?Sized> Write for ExpandableDirectBufferOutputStream<'_, B> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.buffer.put_bytes(self.offset + self.position, buf);
-        self.position += buf.len();
+        let abs_pos = self.offset.checked_add(self.position).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WriteZero, "offset + position overflow")
+        })?;
+        let next_pos = self
+            .position
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WriteZero, "position overflow"))?;
+        if abs_pos.checked_add(buf.len()).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "write end overflow",
+            ));
+        }
+        self.buffer.put_bytes(abs_pos, buf);
+        self.position = next_pos;
         Ok(buf.len())
     }
 
@@ -464,7 +485,3 @@ impl<B: MutableDirectBuffer + ?Sized> Write for ExpandableDirectBufferOutputStre
         Ok(())
     }
 }
-
-/// Convenience helper for `STR_HEADER_LEN` visibility in `io` tests.
-#[allow(dead_code)]
-const _HDR: usize = STR_HEADER_LEN;

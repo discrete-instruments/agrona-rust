@@ -1,8 +1,9 @@
-use alloc::{boxed::Box, format, vec::Vec};
+use alloc::alloc::Layout;
+use alloc::{boxed::Box, format};
 use core::mem::MaybeUninit;
 
 use crate::bit_util::BitUtil;
-use crate::collections::PrimitiveInt;
+use crate::collections::{alloc_uninit_slice, PrimitiveInt};
 use crate::error::AgronaError;
 
 /// Circular array-backed FIFO queue for primitive integers (`IntArrayQueue` / `LongArrayQueue`).
@@ -19,13 +20,7 @@ pub struct PrimitiveArrayQueue<T: PrimitiveInt> {
 
 impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
     pub const MIN_CAPACITY: usize = 8;
-
-    fn alloc_uninit(capacity: usize) -> Box<[MaybeUninit<T>]> {
-        let mut v = Vec::with_capacity(capacity);
-        // SAFETY: `MaybeUninit<T>` requires no initialization.
-        unsafe { v.set_len(capacity) };
-        v.into_boxed_slice()
-    }
+    const MAX_CAPACITY: usize = 1usize << 30;
 
     #[inline]
     pub fn new() -> Self {
@@ -40,14 +35,14 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
             )));
         }
         let capacity = BitUtil::find_next_positive_power_of_two_usize(initial_capacity)
-            .filter(|&c| c <= (i32::MAX as usize))
+            .filter(|&c| c <= Self::MAX_CAPACITY && Layout::array::<MaybeUninit<T>>(c).is_ok())
             .ok_or_else(|| {
                 AgronaError::InvalidArgument(format!(
                     "initial_capacity={initial_capacity} overflows power-of-two capacity"
                 ))
             })?;
         Ok(Self {
-            elements: Self::alloc_uninit(capacity),
+            elements: alloc_uninit_slice(capacity),
             head: 0,
             tail: 0,
             mask: capacity - 1,
@@ -156,8 +151,11 @@ impl<T: PrimitiveInt> PrimitiveArrayQueue<T> {
     #[inline(never)]
     fn increase_capacity(&mut self) {
         let old_cap = self.elements.len();
-        let new_cap = old_cap.checked_shl(1).expect("queue capacity overflow");
-        let mut new_elements = Self::alloc_uninit(new_cap);
+        let new_cap = old_cap
+            .checked_shl(1)
+            .filter(|&c| c <= Self::MAX_CAPACITY && Layout::array::<MaybeUninit<T>>(c).is_ok())
+            .expect("queue capacity overflow");
+        let mut new_elements = alloc_uninit_slice(new_cap);
         let head_idx = self.head & self.mask;
         let first_part = old_cap - head_idx;
         unsafe {
@@ -190,7 +188,7 @@ impl<T: PrimitiveInt> Default for PrimitiveArrayQueue<T> {
 impl<T: PrimitiveInt> Clone for PrimitiveArrayQueue<T> {
     fn clone(&self) -> Self {
         let cap = self.capacity();
-        let mut new_elements = Self::alloc_uninit(cap);
+        let mut new_elements = alloc_uninit_slice(cap);
         let (a, b) = self.as_slices();
         let dst = new_elements.as_mut_ptr() as *mut T;
         // SAFETY: `a.len() + b.len() == self.len() <= cap` and `MaybeUninit<T>` has layout of `T`.

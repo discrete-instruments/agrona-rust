@@ -1,16 +1,12 @@
 #[cfg(feature = "alloc")]
 use alloc::sync::Arc;
 #[cfg(feature = "std")]
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicU64};
 use core::sync::atomic::{AtomicI64, Ordering};
 #[cfg(feature = "std")]
-use core::sync::atomic::AtomicU64;
-#[cfg(feature = "std")]
-use core::time::Duration;
-#[cfg(feature = "std")]
-use std::sync::{Mutex, OnceLock};
-#[cfg(feature = "std")]
-use std::thread::{self, JoinHandle};
+use std::sync::Mutex;
+#[cfg(all(feature = "std", not(unix)))]
+use std::sync::OnceLock;
 #[cfg(all(feature = "std", not(unix)))]
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -182,7 +178,11 @@ impl HighResolutionClock {
         {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|d| (d.as_secs() as i64) * 1_000_000 + (d.subsec_nanos() as i64) / 1_000)
+                .map(|d| {
+                    (d.as_secs() as i64)
+                        .wrapping_mul(1_000_000)
+                        .wrapping_add((d.subsec_nanos() as i64) / 1_000)
+                })
                 .unwrap_or(0)
         }
     }
@@ -327,9 +327,7 @@ impl CachedEpochClock {
 
     #[inline]
     pub fn advance(&self, delta_ms: i64) {
-        let cur = self.time_ms.load(Ordering::Relaxed);
-        self.time_ms
-            .store(cur.wrapping_add(delta_ms), Ordering::Release);
+        self.time_ms.fetch_add(delta_ms, Ordering::Release);
     }
 }
 
@@ -361,9 +359,7 @@ impl CachedNanoClock {
 
     #[inline]
     pub fn advance(&self, delta_ns: i64) {
-        let cur = self.time_ns.load(Ordering::Relaxed);
-        self.time_ns
-            .store(cur.wrapping_add(delta_ns), Ordering::Release);
+        self.time_ns.fetch_add(delta_ns, Ordering::Release);
     }
 }
 
@@ -413,7 +409,7 @@ impl OffsetEpochNanoClock {
         resample_interval_ns: i64,
     ) -> Self {
         let clock = Self {
-            max_measurement_retries,
+            max_measurement_retries: max_measurement_retries.max(1),
             measurement_threshold_ns,
             resample_interval_ns,
             snapshot: CachePadded::new(SeqlockSnapshot {
@@ -438,17 +434,17 @@ impl OffsetEpochNanoClock {
             let first = monotonic_nanos();
             let epoch_ns = HighResolutionClock::epoch_nanos();
             let second = monotonic_nanos();
-            let window = second - first;
+            let window = second.wrapping_sub(first);
 
-            if window < self.measurement_threshold_ns {
+            if window >= 0 && window < self.measurement_threshold_ns {
                 best_epoch_ns = epoch_ns;
-                best_mono_ns = first + ((second - first) >> 1);
+                best_mono_ns = first.wrapping_add(window >> 1);
                 met_threshold = true;
                 break;
-            } else if window < best_window {
+            } else if window >= 0 && window < best_window {
                 best_window = window;
                 best_epoch_ns = epoch_ns;
-                best_mono_ns = first + ((second - first) >> 1);
+                best_mono_ns = first.wrapping_add(window >> 1);
             }
         }
 
@@ -468,13 +464,16 @@ impl OffsetEpochNanoClock {
     }
 
     pub fn sample(&self) {
-        let _guard = self.sample_lock.lock().expect("poisoned OffsetEpochNanoClock");
+        let _guard = self
+            .sample_lock
+            .lock()
+            .expect("poisoned OffsetEpochNanoClock");
         self.sample_locked();
     }
 
     #[inline]
     pub fn is_within_threshold(&self) -> bool {
-        self.snapshot.within_threshold.load(Ordering::Acquire)
+        self.snapshot.within_threshold.load(Ordering::Relaxed)
     }
 
     #[inline]
@@ -491,6 +490,7 @@ impl OffsetEpochNanoClock {
             if self.snapshot.version.load(Ordering::Relaxed) == v1 {
                 return (epoch_ns, mono_ns);
             }
+            ThreadHints::on_spin_wait();
         }
     }
 }
@@ -508,40 +508,38 @@ impl EpochNanoClock for OffsetEpochNanoClock {
     fn nano_time(&self) -> i64 {
         let (epoch_ns, mono_ns) = self.read_snapshot();
         let now_mono = monotonic_nanos();
-        let adj = now_mono - mono_ns;
+        let adj = now_mono.wrapping_sub(mono_ns);
 
         if adj >= 0 && adj <= self.resample_interval_ns {
             return epoch_ns.wrapping_add(adj);
         }
 
-        let _guard = self.sample_lock.lock().expect("poisoned OffsetEpochNanoClock");
+        let _guard = self
+            .sample_lock
+            .lock()
+            .expect("poisoned OffsetEpochNanoClock");
         let (cur_epoch, cur_mono) = self.read_snapshot();
-        let check_adj = monotonic_nanos() - cur_mono;
-        let (final_epoch, final_mono) =
-            if check_adj < 0 || check_adj > self.resample_interval_ns {
-                self.sample_locked();
-                self.read_snapshot()
-            } else {
-                (cur_epoch, cur_mono)
-            };
-        let final_adj = (monotonic_nanos() - final_mono).max(0);
+        let check_adj = monotonic_nanos().wrapping_sub(cur_mono);
+        let (final_epoch, final_mono) = if check_adj < 0 || check_adj > self.resample_interval_ns {
+            self.sample_locked();
+            self.read_snapshot()
+        } else {
+            (cur_epoch, cur_mono)
+        };
+        let final_adj = monotonic_nanos().wrapping_sub(final_mono).max(0);
         final_epoch.wrapping_add(final_adj)
     }
 }
 
 #[cfg(feature = "std")]
-struct TimerHackState {
-    stop_flag: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
-}
-
-#[cfg(feature = "std")]
-static TIMER_HACK_LOCK: OnceLock<Mutex<Option<TimerHackState>>> = OnceLock::new();
-#[cfg(feature = "std")]
 static TIMER_HACK_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// High-resolution timer helper matching `org.agrona.concurrent.HighResolutionTimer`
 /// (including commit #415 thread-safe enable/disable).
+///
+/// Tracks the enabled state thread-safely without spawning a background thread on Unix.
+/// On Windows hosts requiring 1 ms multimedia timer period, callers can pair this flag with
+/// `timeBeginPeriod(1)` / `timeEndPeriod(1)` from `winmm`.
 #[cfg(feature = "std")]
 pub struct HighResolutionTimer;
 
@@ -549,37 +547,16 @@ pub struct HighResolutionTimer;
 impl HighResolutionTimer {
     #[inline]
     pub fn is_enabled() -> bool {
-        TIMER_HACK_ENABLED.load(Ordering::SeqCst)
+        TIMER_HACK_ENABLED.load(Ordering::Acquire)
     }
 
+    #[inline]
     pub fn enable() {
-        let lock = TIMER_HACK_LOCK.get_or_init(|| Mutex::new(None));
-        let mut guard = lock.lock().expect("poisoned HighResolutionTimer lock");
-        if guard.is_some() {
-            return;
-        }
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_clone = Arc::clone(&stop_flag);
-        let handle = thread::Builder::new()
-            .name("high-resolution-timer-hack".to_string())
-            .spawn(move || {
-                while !stop_clone.load(Ordering::Acquire) {
-                    thread::park_timeout(Duration::from_secs(3600));
-                }
-            })
-            .expect("spawn high-resolution-timer-hack");
-        *guard = Some(TimerHackState { stop_flag, handle });
-        TIMER_HACK_ENABLED.store(true, Ordering::SeqCst);
+        let _ = TIMER_HACK_ENABLED.swap(true, Ordering::AcqRel);
     }
 
+    #[inline]
     pub fn disable() {
-        let lock = TIMER_HACK_LOCK.get_or_init(|| Mutex::new(None));
-        let mut guard = lock.lock().expect("poisoned HighResolutionTimer lock");
-        TIMER_HACK_ENABLED.store(false, Ordering::SeqCst);
-        if let Some(state) = guard.take() {
-            state.stop_flag.store(true, Ordering::Release);
-            state.handle.thread().unpark();
-            let _ = state.handle.join();
-        }
+        let _ = TIMER_HACK_ENABLED.swap(false, Ordering::AcqRel);
     }
 }

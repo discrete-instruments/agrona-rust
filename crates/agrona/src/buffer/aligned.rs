@@ -1,12 +1,12 @@
-use alloc::alloc::{alloc_zeroed, dealloc, Layout};
+use alloc::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use alloc::{format, string::ToString};
-use core::cmp::Ordering;
-use core::hash::{Hash, Hasher};
 use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::bit_util::{BitUtil, CACHE_LINE_LENGTH};
-use crate::buffer::{compare_slices_signed, AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer};
+use crate::buffer::{
+    impl_buffer_cmp_hash, AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer,
+};
 use crate::error::AgronaError;
 
 /// Exact-size, zero-initialized, cache-line aligned off-heap buffer with RAII deallocation.
@@ -37,12 +37,19 @@ impl AlignedBuffer {
 
     /// Allocates `capacity` zeroed bytes aligned to 64 bytes (cache-line aligned).
     pub fn new(capacity: usize) -> Self {
-        Self::with_alignment(capacity, Self::DEFAULT_ALIGNMENT)
-            .expect("valid default alignment")
+        Self::with_alignment(capacity, Self::DEFAULT_ALIGNMENT).expect("valid default alignment")
     }
 
     /// Allocates `capacity` zeroed bytes aligned to `alignment` (must be power of two >= 8).
     pub fn with_alignment(capacity: usize, alignment: usize) -> Result<Self, AgronaError> {
+        Self::alloc_internal(capacity, alignment, true)
+    }
+
+    fn alloc_internal(
+        capacity: usize,
+        alignment: usize,
+        zeroed: bool,
+    ) -> Result<Self, AgronaError> {
         if !BitUtil::is_power_of_two_usize(alignment) || alignment < 8 {
             return Err(AgronaError::InvalidArgument(format!(
                 "alignment must be a power of 2 >= 8: alignment={alignment}"
@@ -60,7 +67,13 @@ impl AlignedBuffer {
         let layout = Layout::from_size_align(capacity, alignment)
             .map_err(|e| AgronaError::InvalidArgument(e.to_string()))?;
         // SAFETY: layout size > 0 and alignment is valid power of 2.
-        let raw = unsafe { alloc_zeroed(layout) };
+        let raw = unsafe {
+            if zeroed {
+                alloc_zeroed(layout)
+            } else {
+                alloc(layout)
+            }
+        };
         let ptr = NonNull::new(raw).ok_or_else(|| {
             AgronaError::InvalidState(format!(
                 "failed to allocate aligned buffer of {capacity} bytes"
@@ -75,11 +88,22 @@ impl AlignedBuffer {
 
     /// Creates an aligned copy of `data` with 64-byte alignment.
     pub fn from_slice(data: &[u8]) -> Self {
-        let mut buf = Self::new(data.len());
+        let buf = Self::alloc_internal(data.len(), Self::DEFAULT_ALIGNMENT, false)
+            .expect("valid default alignment");
         if !data.is_empty() {
-            buf.as_mut_slice().copy_from_slice(data);
+            // SAFETY: `buf` has `data.len()` uninitialized writable bytes; `copy_nonoverlapping`
+            // initializes all of them before returning.
+            unsafe {
+                core::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr.as_ptr(), data.len());
+            }
         }
         buf
+    }
+
+    /// Converts this exclusive buffer into a thread-safe [`AtomicAlignedBuffer`].
+    #[inline]
+    pub fn into_atomic(self) -> AtomicAlignedBuffer {
+        AtomicAlignedBuffer(self)
     }
 
     #[inline]
@@ -116,16 +140,19 @@ impl Drop for AlignedBuffer {
 
 impl Clone for AlignedBuffer {
     fn clone(&self) -> Self {
-        let mut copy = Self::with_alignment(self.capacity, self.alignment)
+        let copy = Self::alloc_internal(self.capacity, self.alignment, false)
             .expect("valid existing alignment");
         if self.capacity > 0 {
-            copy.as_mut_slice().copy_from_slice(self.as_slice());
+            // SAFETY: `copy` has `self.capacity` writable bytes; `self.ptr` is distinct.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), copy.ptr.as_ptr(), self.capacity);
+            }
         }
         copy
     }
 }
 
-impl DirectBuffer for AlignedBuffer {
+unsafe impl DirectBuffer for AlignedBuffer {
     #[inline]
     fn capacity(&self) -> usize {
         self.capacity
@@ -137,43 +164,18 @@ impl DirectBuffer for AlignedBuffer {
     }
 }
 
-impl MutableDirectBuffer for AlignedBuffer {
+unsafe impl MutableDirectBuffer for AlignedBuffer {
     #[inline]
     fn as_mut_ptr(&mut self) -> *mut u8 {
         self.ptr.as_ptr()
     }
 }
 
-impl AtomicBuffer for AlignedBuffer {
-    #[inline]
-    fn raw_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
-    }
-}
-
-impl PartialEq for AlignedBuffer {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl Eq for AlignedBuffer {}
-
-impl PartialOrd for AlignedBuffer {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
+impl_buffer_cmp_hash!(AlignedBuffer);
 
 impl Default for AlignedBuffer {
     fn default() -> Self {
         Self::new(0)
-    }
-}
-
-impl Hash for AlignedBuffer {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_slice().hash(state);
     }
 }
 
@@ -213,8 +215,118 @@ impl From<&[u8]> for AlignedBuffer {
     }
 }
 
-impl Ord for AlignedBuffer {
-    fn cmp(&self, other: &Self) -> Ordering {
-        compare_slices_signed(self.as_slice(), other.as_slice())
+/// Shared, cache-line aligned off-heap buffer implementing [`AtomicBuffer`] without exposing
+/// `&self` plain `&[u8]` aliasing.
+#[derive(Debug)]
+pub struct AtomicAlignedBuffer(AlignedBuffer);
+
+unsafe impl Send for AtomicAlignedBuffer {}
+unsafe impl Sync for AtomicAlignedBuffer {}
+
+impl AtomicAlignedBuffer {
+    pub const DEFAULT_ALIGNMENT: usize = AlignedBuffer::DEFAULT_ALIGNMENT;
+
+    #[inline]
+    pub fn new(capacity: usize) -> Self {
+        Self(AlignedBuffer::new(capacity))
+    }
+
+    #[inline]
+    pub fn with_alignment(capacity: usize, alignment: usize) -> Result<Self, AgronaError> {
+        AlignedBuffer::with_alignment(capacity, alignment).map(Self)
+    }
+
+    #[inline]
+    pub fn from_slice(data: &[u8]) -> Self {
+        Self(AlignedBuffer::from_slice(data))
+    }
+
+    #[inline]
+    pub fn from_aligned(buf: AlignedBuffer) -> Self {
+        Self(buf)
+    }
+
+    #[inline]
+    pub fn into_aligned(self) -> AlignedBuffer {
+        self.0
+    }
+
+    #[inline]
+    pub fn alignment(&self) -> usize {
+        self.0.alignment()
+    }
+
+    #[inline]
+    pub fn as_slice_mut(&mut self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.0.as_mut_slice()
+    }
+
+    /// Returns a non-owning [`UnsafeBuffer`] view over this buffer's memory.
+    ///
+    /// # Safety
+    /// Caller must ensure `self` outlives all uses of the returned `UnsafeBuffer` and respects Rust
+    /// aliasing and atomic concurrency rules.
+    #[inline]
+    pub unsafe fn as_unsafe_buffer(&self) -> UnsafeBuffer {
+        self.0.as_unsafe_buffer()
+    }
+}
+
+impl Default for AtomicAlignedBuffer {
+    #[inline]
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl Clone for AtomicAlignedBuffer {
+    fn clone(&self) -> Self {
+        let copy = AlignedBuffer::alloc_internal(self.0.capacity, self.0.alignment, false)
+            .expect("valid existing alignment");
+        if copy.capacity > 0 {
+            let src = self.0.ptr.as_ptr() as *const core::sync::atomic::AtomicU8;
+            let dst = copy.ptr.as_ptr();
+            // SAFETY: `src` is valid for `copy.capacity` initialized bytes and read atomically;
+            // `dst` is a distinct, freshly allocated region of `copy.capacity` writable bytes.
+            // Raw pointer writes avoid constructing `&mut [u8]` over uninitialized memory.
+            unsafe {
+                for i in 0..copy.capacity {
+                    dst.add(i)
+                        .write((&*src.add(i)).load(core::sync::atomic::Ordering::Relaxed));
+                }
+            }
+        }
+        Self(copy)
+    }
+}
+
+unsafe impl AtomicBuffer for AtomicAlignedBuffer {
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.0.capacity
+    }
+
+    #[inline]
+    fn raw_ptr(&self) -> *mut u8 {
+        self.0.ptr.as_ptr()
+    }
+}
+
+impl From<AlignedBuffer> for AtomicAlignedBuffer {
+    #[inline]
+    fn from(buf: AlignedBuffer) -> Self {
+        Self(buf)
+    }
+}
+
+impl From<AtomicAlignedBuffer> for AlignedBuffer {
+    #[inline]
+    fn from(buf: AtomicAlignedBuffer) -> Self {
+        buf.0
     }
 }

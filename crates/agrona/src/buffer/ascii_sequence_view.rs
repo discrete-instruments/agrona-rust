@@ -10,7 +10,6 @@ pub struct AsciiSequenceView<'a> {
     buffer: Option<&'a dyn DirectBuffer>,
     slice: &'a [u8],
     offset: usize,
-    length: usize,
 }
 
 impl<'a> AsciiSequenceView<'a> {
@@ -20,29 +19,41 @@ impl<'a> AsciiSequenceView<'a> {
             buffer: None,
             slice: &[],
             offset: 0,
-            length: 0,
         }
     }
 
     #[inline]
     pub fn new(buffer: &'a dyn DirectBuffer, offset: usize, length: usize) -> Self {
         buffer.bounds_check(offset, length);
-        let slice = &buffer.as_slice()[offset..offset + length];
+        let slice = if length == 0 {
+            &[]
+        } else {
+            // SAFETY: `offset + length <= buffer.capacity()` checked above.
+            unsafe { core::slice::from_raw_parts(buffer.as_ptr().add(offset), length) }
+        };
         Self {
             buffer: Some(buffer),
             slice,
             offset,
-            length,
         }
     }
 
     #[inline]
-    pub fn wrap(&mut self, buffer: &'a dyn DirectBuffer, offset: usize, length: usize) -> &mut Self {
+    pub fn wrap(
+        &mut self,
+        buffer: &'a dyn DirectBuffer,
+        offset: usize,
+        length: usize,
+    ) -> &mut Self {
         buffer.bounds_check(offset, length);
         self.buffer = Some(buffer);
-        self.slice = &buffer.as_slice()[offset..offset + length];
+        self.slice = if length == 0 {
+            &[]
+        } else {
+            // SAFETY: `offset + length <= buffer.capacity()` checked above.
+            unsafe { core::slice::from_raw_parts(buffer.as_ptr().add(offset), length) }
+        };
         self.offset = offset;
-        self.length = length;
         self
     }
 
@@ -51,17 +62,16 @@ impl<'a> AsciiSequenceView<'a> {
         self.buffer = None;
         self.slice = &[];
         self.offset = 0;
-        self.length = 0;
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.length
+        self.slice.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.length == 0
+        self.slice.is_empty()
     }
 
     #[inline]
@@ -82,29 +92,32 @@ impl<'a> AsciiSequenceView<'a> {
     #[inline]
     pub fn char_at(&self, index: usize) -> char {
         assert!(
-            index < self.length,
+            index < self.slice.len(),
             "index={index} out of bounds for length={}",
-            self.length
+            self.slice.len()
         );
         self.slice[index] as char
     }
 
     #[inline]
     pub fn sub_sequence(&self, start: usize, end: usize) -> Self {
-        assert!(start <= end && end <= self.length, "invalid range {start}..{end}");
+        assert!(
+            start <= end && end <= self.slice.len(),
+            "invalid range {start}..{end}"
+        );
         Self {
             buffer: self.buffer,
             slice: &self.slice[start..end],
             offset: self.offset + start,
-            length: end - start,
         }
     }
 
     #[inline]
     pub fn copy_to(&self, dst: &mut dyn MutableDirectBuffer, dst_offset: usize) -> usize {
-        if self.length > 0 {
+        let len = self.slice.len();
+        if len > 0 {
             dst.put_bytes(dst_offset, self.slice);
-            self.length
+            len
         } else {
             0
         }
@@ -112,6 +125,7 @@ impl<'a> AsciiSequenceView<'a> {
 }
 
 impl Default for AsciiSequenceView<'_> {
+    #[inline]
     fn default() -> Self {
         Self::empty()
     }
@@ -156,22 +170,27 @@ impl AsRef<[u8]> for AsciiSequenceView<'_> {
 
 impl fmt::Display for AsciiSequenceView<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.slice.is_empty() {
-            let mut out = [0u8; 256];
-            let mut pos = 0usize;
-            for &b in self.slice {
-                out[pos] = if b.is_ascii() { b } else { b'?' };
-                pos += 1;
-                if pos == out.len() {
-                    // SAFETY: all bytes written into `out` are ASCII.
-                    f.write_str(unsafe { core::str::from_utf8_unchecked(&out[..pos]) })?;
-                    pos = 0;
-                }
-            }
-            if pos > 0 {
+        if self.slice.is_empty() {
+            return Ok(());
+        }
+        if self.slice.is_ascii() {
+            // SAFETY: verified pure ASCII above.
+            return f.write_str(unsafe { core::str::from_utf8_unchecked(self.slice) });
+        }
+        let mut out = [0u8; 256];
+        let mut pos = 0usize;
+        for &b in self.slice {
+            out[pos] = if b.is_ascii() { b } else { b'?' };
+            pos += 1;
+            if pos == out.len() {
                 // SAFETY: all bytes written into `out` are ASCII.
                 f.write_str(unsafe { core::str::from_utf8_unchecked(&out[..pos]) })?;
+                pos = 0;
             }
+        }
+        if pos > 0 {
+            // SAFETY: all bytes written into `out` are ASCII.
+            f.write_str(unsafe { core::str::from_utf8_unchecked(&out[..pos]) })?;
         }
         Ok(())
     }

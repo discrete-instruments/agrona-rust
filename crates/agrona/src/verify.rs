@@ -1,6 +1,6 @@
 use alloc::format;
 #[cfg(feature = "std")]
-use core::hash::Hash;
+use core::hash::{BuildHasher, Hash};
 #[cfg(feature = "std")]
 use std::collections::HashMap;
 
@@ -11,12 +11,12 @@ pub struct Verify;
 
 impl Verify {
     #[inline]
-    pub fn not_none<'a, T>(val: Option<&'a T>, name: &str) -> Result<&'a T, AgronaError> {
+    pub fn not_none<'a, T: ?Sized>(val: Option<&'a T>, name: &str) -> Result<&'a T, AgronaError> {
         val.ok_or_else(|| AgronaError::InvalidArgument(format!("{name} must not be null")))
     }
 
     #[inline]
-    pub fn verify_none<T>(val: Option<&T>, name: &str) -> Result<(), AgronaError> {
+    pub fn verify_none<T: ?Sized>(val: Option<&T>, name: &str) -> Result<(), AgronaError> {
         if val.is_some() {
             Err(AgronaError::InvalidState(format!("{name} must be null")))
         } else {
@@ -26,8 +26,8 @@ impl Verify {
 
     #[cfg(feature = "std")]
     #[inline]
-    pub fn present<'a, K: Eq + Hash + core::fmt::Debug, V>(
-        map: &'a HashMap<K, V>,
+    pub fn present<'a, K: Eq + Hash + core::fmt::Debug, V, S: BuildHasher>(
+        map: &'a HashMap<K, V, S>,
         key: &K,
         name: &str,
     ) -> Result<&'a V, AgronaError> {

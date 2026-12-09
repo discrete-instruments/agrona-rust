@@ -1,6 +1,6 @@
 use core::fmt;
 
-use crate::collections::hashing::{Hashing, DEFAULT_LOAD_FACTOR};
+use crate::collections::hashing::Hashing;
 use crate::collections::prim2obj_map::{Prim2ObjectEntry, Prim2ObjectHashMap};
 use crate::error::AgronaError;
 
@@ -16,11 +16,7 @@ impl<V> BiInt2ObjectMap<V> {
     #[inline]
     pub fn new() -> Self {
         Self {
-            inner: Prim2ObjectHashMap::with_capacity(
-                Prim2ObjectHashMap::<i64, V>::MIN_CAPACITY,
-                DEFAULT_LOAD_FACTOR,
-            )
-            .expect("valid default map"),
+            inner: Prim2ObjectHashMap::new(),
         }
     }
 
@@ -182,9 +178,12 @@ impl<V> BiInt2ObjectMap<V> {
 
     #[inline]
     pub fn keys(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
-        self.inner
-            .keys()
-            .map(|compound| (Hashing::unpack_key_a(compound), Hashing::unpack_key_b(compound)))
+        self.inner.keys().map(|compound| {
+            (
+                Hashing::unpack_key_a(compound),
+                Hashing::unpack_key_b(compound),
+            )
+        })
     }
 
     #[inline]
@@ -200,16 +199,12 @@ impl<V> BiInt2ObjectMap<V> {
 
 impl<V> FromIterator<(i32, i32, V)> for BiInt2ObjectMap<V> {
     fn from_iter<I: IntoIterator<Item = (i32, i32, V)>>(iter: I) -> Self {
-        let iter = iter.into_iter();
-        let (lower, _) = iter.size_hint();
-        let mut map = Self::new();
-        if lower > 0 {
-            map.reserve(lower);
+        Self {
+            inner: iter
+                .into_iter()
+                .map(|(a, b, v)| (Hashing::compound_key(a, b), v))
+                .collect(),
         }
-        for (a, b, v) in iter {
-            map.put(a, b, v);
-        }
-        map
     }
 }
 

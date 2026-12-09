@@ -12,7 +12,6 @@ High-performance primitives, buffers, open-addressing collections, concurrent qu
   - `--no-default-features` (pure `core`): `checksum` (`Crc32`, `Crc32c`), `concurrent::{clocks, CachePadded, NoOpLock}` (`EpochClock`, `EpochMicroClock`, `EpochNanoClock`, `NanoClock`, `CachedEpochClock`, `CachedNanoClock`, `FnClock`), `hints`, `managed_resource`, core `semantic_version`.
   - `--no-default-features --features alloc`: `buffer` (including `BufferSlice`), `collections`, `concurrent::{ringbuffer, broadcast, queues}` (including `RingBufferClaim`), `deadline_timer_wheel`, `ascii_encoding`, `bit_util`, `sbe`, `verify`, `strings`, `error`.
   - `default = ["std"]`: Full OS/threading stack (`io_util` with `MemoryAdvice`/`pre_touch`/`lock_memory`, `mark_file`, `system_util`, `agent`, `OffsetEpochNanoClock`, `HighResolutionTimer`, `errors`, `status`, `affinity`, `shutdown_barrier`).
-  - `disable-bounds-checks`: Elides hot-path bounds/alignment checks on `DirectBuffer` / `MutableDirectBuffer` / `AtomicBuffer`.
 
 ## Installation
 
@@ -20,23 +19,23 @@ Pin in `Cargo.toml`:
 
 ```toml
 [dependencies]
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.11.0" }
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v3.0.0" }
 ```
 
 For `no_std + alloc` targets (using buffers, collections, and ring/broadcast/queue primitives without OS std):
 
 ```toml
 [dependencies]
-agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v2.11.0", default-features = false, features = ["alloc"] }
+agrona = { git = "https://github.com/jstadeusiak/agrona-rust.git", tag = "v3.0.0", default-features = false, features = ["alloc"] }
 ```
 
 ## Quickstart
 
 ```rust
-use agrona::buffer::{AlignedBuffer, DirectBuffer};
+use agrona::buffer::{AtomicAlignedBuffer, DirectBuffer};
 use agrona::concurrent::ringbuffer::{OneToOneRingBuffer, RingBuffer, RingBufferDescriptor};
 
-let buf = AlignedBuffer::new(1024 + RingBufferDescriptor::TRAILER_LENGTH);
+let buf = AtomicAlignedBuffer::new(1024 + RingBufferDescriptor::TRAILER_LENGTH);
 let rb = OneToOneRingBuffer::new(buf).unwrap();
 
 assert!(rb.write(1, b"hello agrona").unwrap());

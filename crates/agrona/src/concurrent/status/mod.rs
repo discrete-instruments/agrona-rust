@@ -3,11 +3,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::bit_util::{CACHE_LINE_LENGTH, SIZE_OF_INT, SIZE_OF_LONG};
-use crate::buffer::{AtomicBuffer, UnsafeBuffer};
+use crate::buffer::{AtomicBuffer, UnsafeBuffer, UnsafeBufferMut, UnsafeBufferRef};
 use crate::concurrent::clocks::{CachedEpochClock, EpochClock};
 use crate::error::AgronaError;
 
 const MAX_LABEL_LEN: usize = CACHE_LINE_LENGTH * 6 - SIZE_OF_INT;
+const MAX_KEY_LEN: usize = CACHE_LINE_LENGTH * 2 - SIZE_OF_LONG - SIZE_OF_LONG; // 112
 
 /// Character encoding selector for counter labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -50,8 +51,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     pub const LABEL_OFFSET: usize = CACHE_LINE_LENGTH * 2; // 128
     pub const FULL_LABEL_LENGTH: usize = CACHE_LINE_LENGTH * 6; // 384
     pub const MAX_LABEL_LENGTH: usize = MAX_LABEL_LEN; // 380
-    pub const MAX_KEY_LENGTH: usize =
-        CACHE_LINE_LENGTH * 2 - SIZE_OF_LONG - SIZE_OF_LONG; // 112
+    pub const MAX_KEY_LENGTH: usize = MAX_KEY_LEN; // 112
     pub const METADATA_LENGTH: usize = Self::LABEL_OFFSET + Self::FULL_LABEL_LENGTH; // 512
 
     #[inline]
@@ -62,6 +62,20 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     #[inline]
     pub const fn meta_data_offset(counter_id: i32) -> usize {
         (counter_id as usize) * Self::METADATA_LENGTH
+    }
+
+    #[inline]
+    fn checked_counter_offset(counter_id: i32) -> Result<usize, AgronaError> {
+        if counter_id < 0 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "counter_id must be >= 0: counter_id={counter_id}"
+            )));
+        }
+        (counter_id as usize)
+            .checked_mul(Self::COUNTER_LENGTH)
+            .ok_or_else(|| {
+                AgronaError::OutOfBounds(format!("counter_id={counter_id} value offset overflow"))
+            })
     }
 
     pub fn new(meta_data_buffer: M, values_buffer: V) -> Result<Self, AgronaError> {
@@ -75,10 +89,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     ) -> Result<Self, AgronaError> {
         meta_data_buffer.verify_alignment()?;
         values_buffer.verify_alignment()?;
-        let required_meta = values_buffer
-            .capacity()
-            .checked_mul(4)
-            .ok_or_else(|| AgronaError::InvalidArgument("values_buffer capacity overflow".to_string()))?;
+        let required_meta = values_buffer.capacity().checked_mul(4).ok_or_else(|| {
+            AgronaError::InvalidArgument("values_buffer capacity overflow".to_string())
+        })?;
         if meta_data_buffer.capacity() < required_meta {
             return Err(AgronaError::InvalidArgument(format!(
                 "metadata buffer capacity={} < required {}",
@@ -86,7 +99,18 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
                 required_meta
             )));
         }
-        let max_counter_id = (values_buffer.capacity() / Self::COUNTER_LENGTH) as i32 - 1;
+        let num_counters = values_buffer.capacity() / Self::COUNTER_LENGTH;
+        if num_counters > (i32::MAX as usize) + 1 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "values_buffer capacity={} exceeds maximum representable counter count",
+                values_buffer.capacity()
+            )));
+        }
+        let max_counter_id = if num_counters == 0 {
+            -1
+        } else {
+            (num_counters - 1) as i32
+        };
         Ok(Self {
             meta_data_buffer,
             values_buffer,
@@ -115,7 +139,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         if self.max_counter_id < 0 {
             0
         } else {
-            (self.max_counter_id + 1) as usize
+            (self.max_counter_id as usize) + 1
         }
     }
 
@@ -279,10 +303,13 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         }
     }
 
-    pub fn for_each_metadata<F: FnMut(i32, i32, UnsafeBuffer, &str)>(&self, mut consumer: F) {
+    pub fn for_each_metadata<F: FnMut(i32, i32, UnsafeBufferRef<'_>, &str)>(
+        &self,
+        mut consumer: F,
+    ) {
         let mut label_buf = [0u8; MAX_LABEL_LEN];
         let mut fallback = String::new();
-        let meta_ptr = self.meta_data_buffer.raw_ptr();
+        let mut key_buf = [0u8; MAX_KEY_LEN];
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
             let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
@@ -291,15 +318,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
                     .meta_data_buffer
                     .get_i32_opaque(meta_offset + Self::TYPE_ID_OFFSET);
                 let label = self.read_label(meta_offset, &mut label_buf, &mut fallback);
-                // SAFETY: `meta_offset + KEY_OFFSET + MAX_KEY_LENGTH <= meta_data_buffer.capacity()`
-                // and points directly into `self.meta_data_buffer` (non-dangling for caller scope).
-                let key_view = unsafe {
-                    UnsafeBuffer::from_raw_parts(
-                        meta_ptr.add(meta_offset + Self::KEY_OFFSET),
-                        Self::MAX_KEY_LENGTH,
-                    )
-                };
-                consumer(counter_id, type_id, key_view, label);
+                self.meta_data_buffer
+                    .get_bytes_relaxed(meta_offset + Self::KEY_OFFSET, &mut key_buf);
+                consumer(counter_id, type_id, UnsafeBufferRef::new(&key_buf), label);
             } else if state == Self::RECORD_UNUSED {
                 break;
             }
@@ -348,15 +369,15 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
     }
 
     /// Iterates every allocated counter whose type matches `type_id`, yielding
-    /// `(counter_id, key_view, label)` with `key_view` pointing into `meta_data_buffer`.
-    pub fn for_each_with_type_id<F: FnMut(i32, UnsafeBuffer, &str)>(
+    /// `(counter_id, key_view, label)` with `key_view` holding an atomic snapshot of the key bytes.
+    pub fn for_each_with_type_id<F: FnMut(i32, UnsafeBufferRef<'_>, &str)>(
         &self,
         type_id: i32,
         mut consumer: F,
     ) {
         let mut label_buf = [0u8; MAX_LABEL_LEN];
         let mut fallback = String::new();
-        let meta_ptr = self.meta_data_buffer.raw_ptr();
+        let mut key_buf = [0u8; MAX_KEY_LEN];
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
             let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
@@ -366,15 +387,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
                     .get_i32_opaque(meta_offset + Self::TYPE_ID_OFFSET);
                 if rec_type_id == type_id {
                     let label = self.read_label(meta_offset, &mut label_buf, &mut fallback);
-                    // SAFETY: `meta_offset + KEY_OFFSET + MAX_KEY_LENGTH <= meta_data_buffer.capacity()`
-                    // and points directly into `self.meta_data_buffer`.
-                    let key_view = unsafe {
-                        UnsafeBuffer::from_raw_parts(
-                            meta_ptr.add(meta_offset + Self::KEY_OFFSET),
-                            Self::MAX_KEY_LENGTH,
-                        )
-                    };
-                    consumer(counter_id, key_view, label);
+                    self.meta_data_buffer
+                        .get_bytes_relaxed(meta_offset + Self::KEY_OFFSET, &mut key_buf);
+                    consumer(counter_id, UnsafeBufferRef::new(&key_buf), label);
                 }
             } else if state == Self::RECORD_UNUSED {
                 break;
@@ -382,14 +397,14 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
         }
     }
 
-    /// Finds the first allocated counter matching `type_id` for which `key_predicate(&key_view)`
+    /// Finds the first allocated counter matching `type_id` for which `key_predicate(key_view)`
     /// returns `true`, or returns [`Self::NULL_COUNTER_ID`].
-    pub fn find_by_type_id_and_key<F: FnMut(&UnsafeBuffer) -> bool>(
+    pub fn find_by_type_id_and_key<F: FnMut(UnsafeBufferRef<'_>) -> bool>(
         &self,
         type_id: i32,
         mut key_predicate: F,
     ) -> i32 {
-        let meta_ptr = self.meta_data_buffer.raw_ptr();
+        let mut key_buf = [0u8; MAX_KEY_LEN];
         for counter_id in 0..=self.max_counter_id {
             let meta_offset = Self::meta_data_offset(counter_id);
             let state = self.meta_data_buffer.get_i32_acquire(meta_offset);
@@ -398,15 +413,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
                     .meta_data_buffer
                     .get_i32_opaque(meta_offset + Self::TYPE_ID_OFFSET);
                 if rec_type_id == type_id {
-                    // SAFETY: `meta_offset + KEY_OFFSET + MAX_KEY_LENGTH <= meta_data_buffer.capacity()`
-                    // and points directly into `self.meta_data_buffer`.
-                    let key_view = unsafe {
-                        UnsafeBuffer::from_raw_parts(
-                            meta_ptr.add(meta_offset + Self::KEY_OFFSET),
-                            Self::MAX_KEY_LENGTH,
-                        )
-                    };
-                    if key_predicate(&key_view) {
+                    self.meta_data_buffer
+                        .get_bytes_relaxed(meta_offset + Self::KEY_OFFSET, &mut key_buf);
+                    if key_predicate(UnsafeBufferRef::new(&key_buf)) {
                         return counter_id;
                     }
                 }
@@ -423,10 +432,14 @@ impl<M: AtomicBuffer, V: AtomicBuffer> CountersReader<M, V> {
 ///
 /// # Example
 /// ```
-/// use agrona::buffer::AlignedBuffer;
+/// use agrona::buffer::AtomicAlignedBuffer;
 /// use agrona::concurrent::status::CountersManager;
 ///
-/// let mut mgr = CountersManager::new(AlignedBuffer::new(512 * 2), AlignedBuffer::new(128 * 2)).unwrap();
+/// let mut mgr = CountersManager::new(
+///     AtomicAlignedBuffer::new(512 * 2),
+///     AtomicAlignedBuffer::new(128 * 2),
+/// )
+/// .unwrap();
 /// let id = mgr.allocate("frames-rx").unwrap();
 /// mgr.set_counter_value(id, 42).unwrap();
 /// assert_eq!(mgr.reader().get_counter_value(id).unwrap(), 42);
@@ -463,8 +476,11 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         epoch_clock: C,
         free_to_reuse_timeout_ms: i64,
     ) -> Result<Self, AgronaError> {
-        meta_data_buffer.assert_writable();
-        values_buffer.assert_writable();
+        if !meta_data_buffer.is_writable() || !values_buffer.is_writable() {
+            return Err(AgronaError::InvalidArgument(
+                "CountersManager metadata and values buffers must be writable".to_string(),
+            ));
+        }
         let reader = CountersReader::with_charset(meta_data_buffer, values_buffer, charset)?;
         Ok(Self {
             reader,
@@ -509,6 +525,7 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         remaining_unallocated + free_reusable
     }
 
+    #[inline]
     fn next_counter_id(&mut self) -> Result<(i32, bool), AgronaError> {
         if !self.free_list.is_empty() {
             let now_ms = self.epoch_clock.time();
@@ -539,7 +556,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
             }
         }
 
-        let next_id = self.high_water_mark_id + 1;
+        let next_id = self.high_water_mark_id.checked_add(1).ok_or_else(|| {
+            AgronaError::InvalidState("max counter id i32::MAX reached".to_string())
+        })?;
         if next_id > self.reader.max_counter_id {
             return Err(AgronaError::InvalidState(format!(
                 "unable to allocate counter, maxCounterId={} reached",
@@ -550,14 +569,30 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         Ok((next_id, false))
     }
 
-    fn rollback_counter_id(&mut self, counter_id: i32, from_free_list: bool) {
-        if from_free_list {
-            self.free_list.push_front(counter_id);
-        } else if self.high_water_mark_id == counter_id {
-            self.high_water_mark_id -= 1;
-        } else {
-            self.free_list.push_back(counter_id);
-        }
+    fn allocate_with_key_bytes(
+        &mut self,
+        label: &str,
+        type_id: i32,
+        key_bytes: &[u8; 112],
+    ) -> Result<i32, AgronaError> {
+        let (counter_id, _) = self.next_counter_id()?;
+        let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
+        self.reader.meta_data_buffer.put_i32_opaque(
+            meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
+            type_id,
+        );
+        self.reader
+            .meta_data_buffer
+            .put_bytes_at(meta_offset + CountersReader::<M, V>::KEY_OFFSET, key_bytes);
+        self.put_label_at(meta_offset, label);
+        self.reader.meta_data_buffer.put_i64_opaque(
+            meta_offset + CountersReader::<M, V>::FREE_FOR_REUSE_DEADLINE_OFFSET,
+            CountersReader::<M, V>::NOT_FREE_TO_REUSE,
+        );
+        self.reader
+            .meta_data_buffer
+            .put_i32_release(meta_offset, CountersReader::<M, V>::RECORD_ALLOCATED);
+        Ok(counter_id)
     }
 
     pub fn allocate(&mut self, label: &str) -> Result<i32, AgronaError> {
@@ -591,35 +626,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
     where
         F: FnMut(&mut [u8; 112]),
     {
-        let (counter_id, from_free) = self.next_counter_id()?;
-        let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
         let mut key_buf = [0u8; 112];
-        self.reader
-            .meta_data_buffer
-            .get_bytes_at(meta_offset + CountersReader::<M, V>::KEY_OFFSET, &mut key_buf);
-        let write_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            key_writer(&mut key_buf);
-        }));
-        if let Err(payload) = write_res {
-            self.rollback_counter_id(counter_id, from_free);
-            std::panic::resume_unwind(payload);
-        }
-        self.reader.meta_data_buffer.put_i32_opaque(
-            meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
-            type_id,
-        );
-        self.reader
-            .meta_data_buffer
-            .put_bytes_at(meta_offset + CountersReader::<M, V>::KEY_OFFSET, &key_buf);
-        self.put_label_at(meta_offset, label);
-        self.reader.meta_data_buffer.put_i64_opaque(
-            meta_offset + CountersReader::<M, V>::FREE_FOR_REUSE_DEADLINE_OFFSET,
-            CountersReader::<M, V>::NOT_FREE_TO_REUSE,
-        );
-        self.reader
-            .meta_data_buffer
-            .put_i32_release(meta_offset, CountersReader::<M, V>::RECORD_ALLOCATED);
-        Ok(counter_id)
+        key_writer(&mut key_buf);
+        self.allocate_with_key_bytes(label, type_id, &key_buf)
     }
 
     pub fn allocate_with_key_buffer<F>(
@@ -629,44 +638,14 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         mut key_writer: F,
     ) -> Result<i32, AgronaError>
     where
-        F: FnMut(&mut UnsafeBuffer),
+        F: FnMut(&mut UnsafeBufferMut<'_>),
     {
-        let (counter_id, from_free) = self.next_counter_id()?;
-        let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
-        let mut key_view = unsafe {
-            UnsafeBuffer::from_raw_parts(
-                self.reader
-                    .meta_data_buffer
-                    .raw_ptr()
-                    .add(meta_offset + CountersReader::<M, V>::KEY_OFFSET),
-                CountersReader::<M, V>::MAX_KEY_LENGTH,
-            )
-        };
-        let write_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut key_buf = [0u8; 112];
+        {
+            let mut key_view = UnsafeBufferMut::new(&mut key_buf);
             key_writer(&mut key_view);
-        }));
-        if let Err(payload) = write_res {
-            self.reader.meta_data_buffer.set_memory_at(
-                meta_offset + CountersReader::<M, V>::KEY_OFFSET,
-                CountersReader::<M, V>::MAX_KEY_LENGTH,
-                0,
-            );
-            self.rollback_counter_id(counter_id, from_free);
-            std::panic::resume_unwind(payload);
         }
-        self.reader.meta_data_buffer.put_i32_opaque(
-            meta_offset + CountersReader::<M, V>::TYPE_ID_OFFSET,
-            type_id,
-        );
-        self.put_label_at(meta_offset, label);
-        self.reader.meta_data_buffer.put_i64_opaque(
-            meta_offset + CountersReader::<M, V>::FREE_FOR_REUSE_DEADLINE_OFFSET,
-            CountersReader::<M, V>::NOT_FREE_TO_REUSE,
-        );
-        self.reader
-            .meta_data_buffer
-            .put_i32_release(meta_offset, CountersReader::<M, V>::RECORD_ALLOCATED);
-        Ok(counter_id)
+        self.allocate_with_key_bytes(label, type_id, &key_buf)
     }
 
     pub fn allocate_raw(
@@ -709,94 +688,84 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
         Ok(counter_id)
     }
 
-    pub fn new_counter(&mut self, label: &str) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+    /// Allocates a counter and returns an [`AtomicCounter`] handle backed by a clone of `values_buffer`.
+    /// Callers remain responsible for calling [`Self::free`] when the counter is no longer needed.
+    pub fn new_counter(&mut self, label: &str) -> Result<AtomicCounter<V>, AgronaError>
+    where
+        V: Clone,
+    {
         let id = self.allocate(label)?;
-        let view = unsafe {
-            UnsafeBuffer::from_raw_parts(
-                self.reader.values_buffer.raw_ptr(),
-                self.reader.values_buffer.capacity(),
-            )
-        };
-        AtomicCounter::new(view, id)
+        AtomicCounter::new(self.reader.values_buffer.clone(), id)
     }
 
+    /// Allocates a counter with `type_id` and returns an [`AtomicCounter`] backed by a clone of `values_buffer`.
+    /// Callers remain responsible for calling [`Self::free`] when the counter is no longer needed.
     pub fn new_counter_with_type(
         &mut self,
         type_id: i32,
         label: &str,
-    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+    ) -> Result<AtomicCounter<V>, AgronaError>
+    where
+        V: Clone,
+    {
         let id = self.allocate_with_type(type_id, label)?;
-        let view = unsafe {
-            UnsafeBuffer::from_raw_parts(
-                self.reader.values_buffer.raw_ptr(),
-                self.reader.values_buffer.capacity(),
-            )
-        };
-        AtomicCounter::new(view, id)
+        AtomicCounter::new(self.reader.values_buffer.clone(), id)
     }
 
+    /// Allocates a counter with key and returns an [`AtomicCounter`] backed by a clone of `values_buffer`.
+    /// Callers remain responsible for calling [`Self::free`] when the counter is no longer needed.
     pub fn new_counter_with_key<F>(
         &mut self,
         label: &str,
         type_id: i32,
         key_writer: F,
-    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError>
+    ) -> Result<AtomicCounter<V>, AgronaError>
     where
+        V: Clone,
         F: FnMut(&mut [u8; 112]),
     {
         let id = self.allocate_with_key(label, type_id, key_writer)?;
-        let view = unsafe {
-            UnsafeBuffer::from_raw_parts(
-                self.reader.values_buffer.raw_ptr(),
-                self.reader.values_buffer.capacity(),
-            )
-        };
-        AtomicCounter::new(view, id)
+        AtomicCounter::new(self.reader.values_buffer.clone(), id)
     }
 
-    pub fn new_position(&mut self, label: &str) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+    /// Allocates a counter and returns an [`UnsafeBufferPosition`] backed by a clone of `values_buffer`.
+    /// Callers remain responsible for calling [`Self::free`] when the position is no longer needed.
+    pub fn new_position(&mut self, label: &str) -> Result<UnsafeBufferPosition<V>, AgronaError>
+    where
+        V: Clone,
+    {
         let id = self.allocate(label)?;
-        let view = unsafe {
-            UnsafeBuffer::from_raw_parts(
-                self.reader.values_buffer.raw_ptr(),
-                self.reader.values_buffer.capacity(),
-            )
-        };
-        UnsafeBufferPosition::new(view, id)
+        UnsafeBufferPosition::new(self.reader.values_buffer.clone(), id)
     }
 
+    /// Allocates a counter with `type_id` and returns an [`UnsafeBufferPosition`] backed by a clone of `values_buffer`.
+    /// Callers remain responsible for calling [`Self::free`] when the position is no longer needed.
     pub fn new_position_with_type(
         &mut self,
         type_id: i32,
         label: &str,
-    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+    ) -> Result<UnsafeBufferPosition<V>, AgronaError>
+    where
+        V: Clone,
+    {
         let id = self.allocate_with_type(type_id, label)?;
-        let view = unsafe {
-            UnsafeBuffer::from_raw_parts(
-                self.reader.values_buffer.raw_ptr(),
-                self.reader.values_buffer.capacity(),
-            )
-        };
-        UnsafeBufferPosition::new(view, id)
+        UnsafeBufferPosition::new(self.reader.values_buffer.clone(), id)
     }
 
+    /// Allocates a counter with key and returns an [`UnsafeBufferPosition`] backed by a clone of `values_buffer`.
+    /// Callers remain responsible for calling [`Self::free`] when the position is no longer needed.
     pub fn new_position_with_key<F>(
         &mut self,
         label: &str,
         type_id: i32,
         key_writer: F,
-    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError>
+    ) -> Result<UnsafeBufferPosition<V>, AgronaError>
     where
+        V: Clone,
         F: FnMut(&mut [u8; 112]),
     {
         let id = self.allocate_with_key(label, type_id, key_writer)?;
-        let view = unsafe {
-            UnsafeBuffer::from_raw_parts(
-                self.reader.values_buffer.raw_ptr(),
-                self.reader.values_buffer.capacity(),
-            )
-        };
-        UnsafeBufferPosition::new(view, id)
+        UnsafeBufferPosition::new(self.reader.values_buffer.clone(), id)
     }
 
     pub fn free(&mut self, counter_id: i32) -> Result<(), AgronaError> {
@@ -902,12 +871,11 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
     pub fn append_to_label(&mut self, counter_id: i32, suffix: &str) -> Result<(), AgronaError> {
         self.reader.validate_counter_id(counter_id)?;
         let meta_offset = CountersReader::<M, V>::meta_data_offset(counter_id);
-        let existing_len = self
-            .reader
-            .meta_data_buffer
-            .get_i32_volatile(meta_offset + CountersReader::<M, V>::LABEL_OFFSET)
-            .clamp(0, CountersReader::<M, V>::MAX_LABEL_LENGTH as i32)
-            as usize;
+        let existing_len =
+            self.reader
+                .meta_data_buffer
+                .get_i32_volatile(meta_offset + CountersReader::<M, V>::LABEL_OFFSET)
+                .clamp(0, CountersReader::<M, V>::MAX_LABEL_LENGTH as i32) as usize;
         let max_suffix = CountersReader::<M, V>::MAX_LABEL_LENGTH - existing_len;
         let mut buf = [0u8; MAX_LABEL_LEN];
         let encoded_len = self.encode_label_into(suffix, max_suffix, &mut buf);
@@ -968,7 +936,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
                     cap -= 1;
                 }
                 if cap > 0 {
-                    self.reader.meta_data_buffer.put_bytes_at(data_off, &bytes[..cap]);
+                    self.reader
+                        .meta_data_buffer
+                        .put_bytes_at(data_off, &bytes[..cap]);
                 }
                 cap
             }
@@ -985,7 +955,9 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> CountersManager<M, V, C> {
                     let mut buf = [0u8; MAX_LABEL_LEN];
                     let len = self.encode_label_into(label, max_len, &mut buf);
                     if len > 0 {
-                        self.reader.meta_data_buffer.put_bytes_at(data_off, &buf[..len]);
+                        self.reader
+                            .meta_data_buffer
+                            .put_bytes_at(data_off, &buf[..len]);
                     }
                     len
                 }
@@ -1005,8 +977,9 @@ pub struct ConcurrentCountersManager<
     V: AtomicBuffer = UnsafeBuffer,
     C: EpochClock = CachedEpochClock,
 > {
-    inner: Mutex<CountersManager<M, V, C>>,
+    // Declare `reader` before `inner` so raw views drop before `inner` releases owned buffers.
     reader: CountersReader<UnsafeBuffer, UnsafeBuffer>,
+    inner: Mutex<CountersManager<M, V, C>>,
 }
 
 impl<M: AtomicBuffer, V: AtomicBuffer> ConcurrentCountersManager<M, V, CachedEpochClock> {
@@ -1047,8 +1020,8 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
         };
         let reader = CountersReader::with_charset(meta_view, val_view, manager.reader.charset)?;
         Ok(Self {
-            inner: Mutex::new(manager),
             reader,
+            inner: Mutex::new(manager),
         })
     }
 
@@ -1063,7 +1036,10 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
     }
 
     pub fn available(&self) -> usize {
-        self.inner.lock().expect("poisoned ConcurrentCountersManager").available()
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .available()
     }
 
     pub fn allocate(&self, label: &str) -> Result<i32, AgronaError> {
@@ -1084,15 +1060,37 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
         &self,
         label: &str,
         type_id: i32,
-        key_writer: F,
+        mut key_writer: F,
     ) -> Result<i32, AgronaError>
     where
         F: FnMut(&mut [u8; 112]),
     {
+        let mut key_buf = [0u8; 112];
+        key_writer(&mut key_buf);
         self.inner
             .lock()
             .expect("poisoned ConcurrentCountersManager")
-            .allocate_with_key(label, type_id, key_writer)
+            .allocate_with_key_bytes(label, type_id, &key_buf)
+    }
+
+    pub fn allocate_with_key_buffer<F>(
+        &self,
+        label: &str,
+        type_id: i32,
+        mut key_writer: F,
+    ) -> Result<i32, AgronaError>
+    where
+        F: FnMut(&mut UnsafeBufferMut<'_>),
+    {
+        let mut key_buf = [0u8; 112];
+        {
+            let mut key_view = UnsafeBufferMut::new(&mut key_buf);
+            key_writer(&mut key_view);
+        }
+        self.inner
+            .lock()
+            .expect("poisoned ConcurrentCountersManager")
+            .allocate_with_key_bytes(label, type_id, &key_buf)
     }
 
     pub fn allocate_raw(&self, type_id: i32, key: &[u8], label: &[u8]) -> Result<i32, AgronaError> {
@@ -1102,40 +1100,60 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
             .allocate_raw(type_id, key, label)
     }
 
-    pub fn new_counter(&self, label: &str) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+    /// Allocates a counter and returns an [`AtomicCounter`] backed by a clone of `values_buffer`.
+    /// Callers must call [`Self::free`] unless using [`Self::new_counter_managed`].
+    pub fn new_counter(&self, label: &str) -> Result<AtomicCounter<V>, AgronaError>
+    where
+        V: Clone,
+    {
         self.inner
             .lock()
             .expect("poisoned ConcurrentCountersManager")
             .new_counter(label)
     }
 
+    /// Allocates a counter with `type_id` and returns an [`AtomicCounter`] backed by a clone of `values_buffer`.
+    /// Callers must call [`Self::free`] unless using [`Self::new_counter_with_type_managed`].
     pub fn new_counter_with_type(
         &self,
         type_id: i32,
         label: &str,
-    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError> {
+    ) -> Result<AtomicCounter<V>, AgronaError>
+    where
+        V: Clone,
+    {
         self.inner
             .lock()
             .expect("poisoned ConcurrentCountersManager")
             .new_counter_with_type(type_id, label)
     }
 
+    /// Allocates a counter with key and returns an [`AtomicCounter`] backed by a clone of `values_buffer`.
+    /// Callers must call [`Self::free`] unless using [`Self::new_counter_with_key_managed`].
     pub fn new_counter_with_key<F>(
         &self,
         label: &str,
         type_id: i32,
-        key_writer: F,
-    ) -> Result<AtomicCounter<UnsafeBuffer>, AgronaError>
+        mut key_writer: F,
+    ) -> Result<AtomicCounter<V>, AgronaError>
     where
+        V: Clone,
         F: FnMut(&mut [u8; 112]),
     {
-        self.inner
+        let mut key_buf = [0u8; 112];
+        key_writer(&mut key_buf);
+        let mut mgr = self
+            .inner
             .lock()
-            .expect("poisoned ConcurrentCountersManager")
-            .new_counter_with_key(label, type_id, key_writer)
+            .expect("poisoned ConcurrentCountersManager");
+        let id = mgr.allocate_with_key_bytes(label, type_id, &key_buf)?;
+        AtomicCounter::new(mgr.reader.values_buffer.clone(), id)
     }
 
-    pub fn new_position(&self, label: &str) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+    pub fn new_position(&self, label: &str) -> Result<UnsafeBufferPosition<V>, AgronaError>
+    where
+        V: Clone,
+    {
         self.inner
             .lock()
             .expect("poisoned ConcurrentCountersManager")
@@ -1146,7 +1164,10 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
         &self,
         type_id: i32,
         label: &str,
-    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError> {
+    ) -> Result<UnsafeBufferPosition<V>, AgronaError>
+    where
+        V: Clone,
+    {
         self.inner
             .lock()
             .expect("poisoned ConcurrentCountersManager")
@@ -1157,15 +1178,20 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
         &self,
         label: &str,
         type_id: i32,
-        key_writer: F,
-    ) -> Result<UnsafeBufferPosition<UnsafeBuffer>, AgronaError>
+        mut key_writer: F,
+    ) -> Result<UnsafeBufferPosition<V>, AgronaError>
     where
+        V: Clone,
         F: FnMut(&mut [u8; 112]),
     {
-        self.inner
+        let mut key_buf = [0u8; 112];
+        key_writer(&mut key_buf);
+        let mut mgr = self
+            .inner
             .lock()
-            .expect("poisoned ConcurrentCountersManager")
-            .new_position_with_key(label, type_id, key_writer)
+            .expect("poisoned ConcurrentCountersManager");
+        let id = mgr.allocate_with_key_bytes(label, type_id, &key_buf)?;
+        UnsafeBufferPosition::new(mgr.reader.values_buffer.clone(), id)
     }
 
     pub fn free(&self, counter_id: i32) -> Result<(), AgronaError> {
@@ -1233,6 +1259,78 @@ impl<M: AtomicBuffer, V: AtomicBuffer, C: EpochClock> ConcurrentCountersManager<
     }
 }
 
+impl<
+        M: AtomicBuffer + Send + 'static,
+        V: AtomicBuffer + Clone + Send + 'static,
+        C: EpochClock + Send + 'static,
+    > ConcurrentCountersManager<M, V, C>
+{
+    fn finish_managed_counter(
+        self: &Arc<Self>,
+        id: i32,
+        values_buf: V,
+    ) -> Result<AtomicCounter<V>, AgronaError> {
+        let mgr_weak = Arc::downgrade(self);
+        let res = AtomicCounter::with_close_hook(values_buf, id, move |cid| {
+            if let Some(arc) = mgr_weak.upgrade() {
+                let _ = arc.free(cid);
+            }
+        });
+        if res.is_err() {
+            let _ = self.free(id);
+        }
+        res
+    }
+
+    /// Allocates a counter and binds its close/drop hook to automatically free the slot on `self`.
+    pub fn new_counter_managed(
+        self: &Arc<Self>,
+        label: &str,
+    ) -> Result<AtomicCounter<V>, AgronaError> {
+        self.new_counter_with_type_managed(CountersReader::<M, V>::DEFAULT_TYPE_ID, label)
+    }
+
+    /// Allocates a counter with `type_id` and binds its close/drop hook to free the slot on `self`.
+    pub fn new_counter_with_type_managed(
+        self: &Arc<Self>,
+        type_id: i32,
+        label: &str,
+    ) -> Result<AtomicCounter<V>, AgronaError> {
+        let (id, values_buf) = {
+            let mut mgr = self
+                .inner
+                .lock()
+                .expect("poisoned ConcurrentCountersManager");
+            let id = mgr.allocate_with_type(type_id, label)?;
+            (id, mgr.reader.values_buffer.clone())
+        };
+        self.finish_managed_counter(id, values_buf)
+    }
+
+    /// Allocates a counter with key and binds its close/drop hook to free the slot on `self`.
+    pub fn new_counter_with_key_managed<F>(
+        self: &Arc<Self>,
+        label: &str,
+        type_id: i32,
+        mut key_writer: F,
+    ) -> Result<AtomicCounter<V>, AgronaError>
+    where
+        F: FnMut(&mut [u8; 112]),
+    {
+        let mut key_buf = [0u8; 112];
+        key_writer(&mut key_buf);
+        let (id, values_buf) = {
+            let mut mgr = self
+                .inner
+                .lock()
+                .expect("poisoned ConcurrentCountersManager");
+            let id = mgr.allocate_with_key_bytes(label, type_id, &key_buf)?;
+            (id, mgr.reader.values_buffer.clone())
+        };
+        self.finish_managed_counter(id, values_buf)
+    }
+}
+
 /// Off-heap 64-bit atomic counter handle matching `org.agrona.concurrent.status.AtomicCounter`.
 ///
 /// Verifies alignment and bounds in `new()`, while `get()` and `set()` preserve Java `SeqCst`
@@ -1247,14 +1345,13 @@ pub struct AtomicCounter<V: AtomicBuffer = UnsafeBuffer> {
 
 impl<V: AtomicBuffer> AtomicCounter<V> {
     pub fn new(buffer: V, counter_id: i32) -> Result<Self, AgronaError> {
-        if counter_id < 0 {
-            return Err(AgronaError::InvalidArgument(format!(
-                "counter_id must be >= 0: counter_id={counter_id}"
-            )));
-        }
+        let value_offset = CountersReader::<V, V>::checked_counter_offset(counter_id)?;
         buffer.verify_alignment()?;
-        buffer.assert_writable();
-        let value_offset = CountersReader::<V, V>::counter_offset(counter_id);
+        if !buffer.is_writable() {
+            return Err(AgronaError::InvalidArgument(
+                "AtomicCounter buffer must be writable".to_string(),
+            ));
+        }
         if value_offset
             .checked_add(SIZE_OF_LONG)
             .map_or(true, |end| end > buffer.capacity())
@@ -1279,11 +1376,7 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
         unsafe { &*(self.buffer.raw_ptr().add(self.value_offset) as *const AtomicI64) }
     }
 
-    pub fn with_close_hook<F>(
-        buffer: V,
-        counter_id: i32,
-        on_close: F,
-    ) -> Result<Self, AgronaError>
+    pub fn with_close_hook<F>(buffer: V, counter_id: i32, on_close: F) -> Result<Self, AgronaError>
     where
         F: Fn(i32) + Send + Sync + 'static,
     {
@@ -1373,35 +1466,35 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
 
     #[inline]
     pub fn increment(&self) -> i64 {
-        self.atomic().fetch_add(1, Ordering::AcqRel)
+        self.atomic().fetch_add(1, Ordering::SeqCst)
     }
 
     #[inline]
     pub fn decrement(&self) -> i64 {
-        self.atomic().fetch_sub(1, Ordering::AcqRel)
+        self.atomic().fetch_sub(1, Ordering::SeqCst)
     }
 
     #[inline]
     pub fn get_and_add(&self, increment: i64) -> i64 {
-        self.atomic().fetch_add(increment, Ordering::AcqRel)
+        self.atomic().fetch_add(increment, Ordering::SeqCst)
     }
 
     #[inline]
     pub fn add_and_get(&self, increment: i64) -> i64 {
         self.atomic()
-            .fetch_add(increment, Ordering::AcqRel)
+            .fetch_add(increment, Ordering::SeqCst)
             .wrapping_add(increment)
     }
 
     #[inline]
     pub fn get_and_set(&self, value: i64) -> i64 {
-        self.atomic().swap(value, Ordering::AcqRel)
+        self.atomic().swap(value, Ordering::SeqCst)
     }
 
     #[inline]
     pub fn compare_and_set(&self, expected: i64, update: i64) -> bool {
         self.atomic()
-            .compare_exchange(expected, update, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(expected, update, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
     }
 
@@ -1409,42 +1502,56 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
     pub fn compare_and_exchange(&self, expected: i64, update: i64) -> i64 {
         match self
             .atomic()
-            .compare_exchange(expected, update, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(expected, update, Ordering::SeqCst, Ordering::SeqCst)
         {
             Ok(v) | Err(v) => v,
         }
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by a release store; safe only with a single writer.
     #[inline]
     pub fn increment_release(&self) -> i64 {
         self.get_and_add_release(1)
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by a release store; safe only with a single writer.
     #[inline]
     pub fn increment_ordered(&self) -> i64 {
         self.increment_release()
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by an opaque store; safe only with a single writer.
     #[inline]
     pub fn increment_opaque(&self) -> i64 {
         self.get_and_add_opaque(1)
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by a release store; safe only with a single writer.
     #[inline]
     pub fn decrement_release(&self) -> i64 {
         self.get_and_add_release(-1)
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by a release store; safe only with a single writer.
     #[inline]
     pub fn decrement_ordered(&self) -> i64 {
         self.decrement_release()
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by an opaque store; safe only with a single writer.
     #[inline]
     pub fn decrement_opaque(&self) -> i64 {
         self.get_and_add_opaque(-1)
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by a release store; safe only with a single writer.
     #[inline]
     pub fn get_and_add_release(&self, increment: i64) -> i64 {
         let cur = self.atomic().load(Ordering::Relaxed);
@@ -1453,11 +1560,15 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
         cur
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by a release store; safe only with a single writer.
     #[inline]
     pub fn get_and_add_ordered(&self, increment: i64) -> i64 {
         self.get_and_add_release(increment)
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic load followed by an opaque store; safe only with a single writer.
     #[inline]
     pub fn get_and_add_opaque(&self, increment: i64) -> i64 {
         let cur = self.atomic().load(Ordering::Relaxed);
@@ -1466,6 +1577,8 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
         cur
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     pub fn propose_max(&self, proposed: i64) -> bool {
         let cur = self.atomic().load(Ordering::Relaxed);
@@ -1477,11 +1590,15 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
         }
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     pub fn propose_max_opaque(&self, proposed: i64) -> bool {
         self.propose_max(proposed)
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     pub fn propose_max_release(&self, proposed: i64) -> bool {
         let cur = self.atomic().load(Ordering::Relaxed);
@@ -1493,6 +1610,8 @@ impl<V: AtomicBuffer> AtomicCounter<V> {
         }
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     pub fn propose_max_ordered(&self, proposed: i64) -> bool {
         self.propose_max_release(proposed)
@@ -1564,14 +1683,8 @@ pub struct UnsafeBufferPosition<V: AtomicBuffer = UnsafeBuffer> {
 
 impl<V: AtomicBuffer> UnsafeBufferPosition<V> {
     pub fn new(buffer: V, counter_id: i32) -> Result<Self, AgronaError> {
-        if counter_id < 0 {
-            return Err(AgronaError::InvalidArgument(format!(
-                "counter_id must be >= 0: counter_id={counter_id}"
-            )));
-        }
+        let offset = CountersReader::<V, V>::checked_counter_offset(counter_id)?;
         buffer.verify_alignment()?;
-        buffer.assert_writable();
-        let offset = CountersReader::<V, V>::counter_offset(counter_id);
         if offset
             .checked_add(SIZE_OF_LONG)
             .map_or(true, |end| end > buffer.capacity())
@@ -1595,11 +1708,7 @@ impl<V: AtomicBuffer> UnsafeBufferPosition<V> {
         unsafe { &*(self.buffer.raw_ptr().add(self.offset) as *const AtomicI64) }
     }
 
-    pub fn with_close_hook<F>(
-        buffer: V,
-        counter_id: i32,
-        on_close: F,
-    ) -> Result<Self, AgronaError>
+    pub fn with_close_hook<F>(buffer: V, counter_id: i32, on_close: F) -> Result<Self, AgronaError>
     where
         F: Fn(i32) + Send + Sync + 'static,
     {
@@ -1682,26 +1791,33 @@ impl<V: AtomicBuffer> ReadablePosition for UnsafeBufferPosition<V> {
 impl<V: AtomicBuffer> Position for UnsafeBufferPosition<V> {
     #[inline]
     fn set(&self, value: i64) {
+        self.buffer.assert_writable();
         self.atomic().store(value, Ordering::Relaxed);
     }
 
     #[inline]
     fn set_release(&self, value: i64) {
+        self.buffer.assert_writable();
         self.atomic().store(value, Ordering::Release);
     }
 
     #[inline]
     fn set_volatile(&self, value: i64) {
+        self.buffer.assert_writable();
         self.atomic().store(value, Ordering::SeqCst);
     }
 
     #[inline]
     fn set_opaque(&self, value: i64) {
+        self.buffer.assert_writable();
         self.atomic().store(value, Ordering::Relaxed);
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     fn propose_max(&self, proposed: i64) -> bool {
+        self.buffer.assert_writable();
         let cur = self.atomic().load(Ordering::Relaxed);
         if cur < proposed {
             self.atomic().store(proposed, Ordering::Relaxed);
@@ -1711,8 +1827,11 @@ impl<V: AtomicBuffer> Position for UnsafeBufferPosition<V> {
         }
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     fn propose_max_release(&self, proposed: i64) -> bool {
+        self.buffer.assert_writable();
         let cur = self.atomic().load(Ordering::Relaxed);
         if cur < proposed {
             self.atomic().store(proposed, Ordering::Release);
@@ -1722,6 +1841,8 @@ impl<V: AtomicBuffer> Position for UnsafeBufferPosition<V> {
         }
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     fn propose_max_opaque(&self, proposed: i64) -> bool {
         self.propose_max(proposed)
@@ -1824,9 +1945,11 @@ impl Position for AtomicLongPosition {
         self.value.store(value, Ordering::Relaxed);
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     fn propose_max(&self, proposed: i64) -> bool {
-        if self.value.load(Ordering::Relaxed) < proposed {
+        if self.value.load(Ordering::SeqCst) < proposed {
             self.value.store(proposed, Ordering::Relaxed);
             true
         } else {
@@ -1834,9 +1957,11 @@ impl Position for AtomicLongPosition {
         }
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     fn propose_max_release(&self, proposed: i64) -> bool {
-        if self.value.load(Ordering::Relaxed) < proposed {
+        if self.value.load(Ordering::SeqCst) < proposed {
             self.value.store(proposed, Ordering::Release);
             true
         } else {
@@ -1844,9 +1969,11 @@ impl Position for AtomicLongPosition {
         }
     }
 
+    /// # Single-Writer Contract
+    /// Performs a non-atomic check-then-set; safe only with a single writer.
     #[inline]
     fn propose_max_opaque(&self, proposed: i64) -> bool {
-        if self.value.load(Ordering::Relaxed) < proposed {
+        if self.value.load(Ordering::SeqCst) < proposed {
             self.value.store(proposed, Ordering::Relaxed);
             true
         } else {
@@ -1912,14 +2039,8 @@ pub struct UnsafeBufferStatusIndicator<V: AtomicBuffer = UnsafeBuffer> {
 
 impl<V: AtomicBuffer> UnsafeBufferStatusIndicator<V> {
     pub fn new(buffer: V, counter_id: i32) -> Result<Self, AgronaError> {
-        if counter_id < 0 {
-            return Err(AgronaError::InvalidArgument(format!(
-                "counter_id must be >= 0: counter_id={counter_id}"
-            )));
-        }
+        let offset = CountersReader::<V, V>::checked_counter_offset(counter_id)?;
         buffer.verify_alignment()?;
-        buffer.assert_writable();
-        let offset = CountersReader::<V, V>::counter_offset(counter_id);
         if offset
             .checked_add(SIZE_OF_LONG)
             .map_or(true, |end| end > buffer.capacity())
@@ -1977,16 +2098,19 @@ impl<V: AtomicBuffer> StatusIndicatorReader for UnsafeBufferStatusIndicator<V> {
 impl<V: AtomicBuffer> StatusIndicator for UnsafeBufferStatusIndicator<V> {
     #[inline]
     fn set_volatile(&self, value: i64) {
+        self.buffer.assert_writable();
         self.atomic().store(value, Ordering::SeqCst);
     }
 
     #[inline]
     fn set_release(&self, value: i64) {
+        self.buffer.assert_writable();
         self.atomic().store(value, Ordering::Release);
     }
 
     #[inline]
     fn set_opaque(&self, value: i64) {
+        self.buffer.assert_writable();
         self.atomic().store(value, Ordering::Relaxed);
     }
 }

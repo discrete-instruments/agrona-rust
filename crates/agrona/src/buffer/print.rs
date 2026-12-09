@@ -25,8 +25,10 @@ impl PrintBufferUtil {
         if length == 0 {
             return String::new();
         }
-        let mut out = String::with_capacity(length * 2);
-        Self::append_hex_dump_range(&mut out, buffer, from_index, length);
+        // SAFETY: bounds checked above.
+        let src = unsafe { core::slice::from_raw_parts(buffer.as_ptr().add(from_index), length) };
+        let mut out = String::with_capacity(length.saturating_mul(2));
+        Self::append_hex_slice(&mut out, src);
         out
     }
 
@@ -39,8 +41,8 @@ impl PrintBufferUtil {
         if length == 0 {
             return String::new();
         }
-        let mut out = String::with_capacity(length * 2);
-        Self::append_hex_dump_bytes_range(&mut out, bytes, from_index, length);
+        let mut out = String::with_capacity(length.saturating_mul(2));
+        Self::append_hex_slice(&mut out, &bytes[from_index..from_index + length]);
         out
     }
 
@@ -58,12 +60,9 @@ impl PrintBufferUtil {
         if length == 0 {
             return;
         }
-        Self::append_hex_dump_bytes_range(
-            builder,
-            &buffer.as_slice()[from_index..from_index + length],
-            0,
-            length,
-        );
+        // SAFETY: bounds checked above.
+        let src = unsafe { core::slice::from_raw_parts(buffer.as_ptr().add(from_index), length) };
+        Self::append_hex_slice(builder, src);
     }
 
     pub fn append_hex_dump_bytes(builder: &mut String, bytes: &[u8]) {
@@ -80,8 +79,11 @@ impl PrintBufferUtil {
         if length == 0 {
             return;
         }
-        let src = &bytes[from_index..from_index + length];
-        builder.reserve(length * 2);
+        Self::append_hex_slice(builder, &bytes[from_index..from_index + length]);
+    }
+
+    fn append_hex_slice(builder: &mut String, src: &[u8]) {
+        builder.reserve(src.len().saturating_mul(2));
         let mut stack = [0u8; 64];
         for chunk in src.chunks(32) {
             for (i, &b) in chunk.iter().enumerate() {
@@ -106,7 +108,8 @@ impl PrintBufferUtil {
         if length == 0 {
             return String::new();
         }
-        let mut out = String::with_capacity((((length + 15) >> 4) + 4) * 80);
+        let mut out =
+            String::with_capacity(length.div_ceil(16).saturating_add(4).saturating_mul(80));
         Self::append_pretty_hex_dump_range(&mut out, buffer, offset, length);
         out
     }
@@ -126,16 +129,19 @@ impl PrintBufferUtil {
             return;
         }
 
-        let slice = &buffer.as_slice()[offset..offset + length];
+        // SAFETY: bounds checked above.
+        let slice = unsafe { core::slice::from_raw_parts(buffer.as_ptr().add(offset), length) };
         let newline = if cfg!(windows) { "\r\n" } else { "\n" };
-        let rows = (length + 15) >> 4;
-        builder.reserve((rows + 4) * 80);
+        let rows = length.div_ceil(16);
+        builder.reserve(rows.saturating_add(4).saturating_mul(80));
 
         builder.push_str("         +-------------------------------------------------+");
         builder.push_str(newline);
         builder.push_str("         |  0  1  2  3  4  5  6  7  8  9  a  b  c  d  e  f |");
         builder.push_str(newline);
-        builder.push_str("+--------+-------------------------------------------------+----------------+");
+        builder.push_str(
+            "+--------+-------------------------------------------------+----------------+",
+        );
 
         let full_rows = length >> 4;
         let remainder = length & 15;
@@ -161,7 +167,9 @@ impl PrintBufferUtil {
         }
 
         builder.push_str(newline);
-        builder.push_str("+--------+-------------------------------------------------+----------------+");
+        builder.push_str(
+            "+--------+-------------------------------------------------+----------------+",
+        );
     }
 
     #[inline]

@@ -1,13 +1,15 @@
-use alloc::{boxed::Box, string::ToString, vec, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec};
+use core::alloc::Layout;
 use core::borrow::Borrow;
 use core::fmt;
 use core::hash::Hash;
+use core::iter::FusedIterator;
 use core::mem::MaybeUninit;
 
 use crate::bit_util::BitUtil;
 use crate::collections::bitset::{BitSet, BitSetOnesIter};
 use crate::collections::hashing::{Hashing, DEFAULT_LOAD_FACTOR};
-use crate::collections::validate_load_factor;
+use crate::collections::{alloc_uninit_slice, table_capacity_for, validate_load_factor};
 use crate::error::AgronaError;
 
 /// Open-addressing hash set for owned `T` values supporting 1-byte H2 metadata tags,
@@ -37,29 +39,32 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
             initial_capacity.max(Self::DEFAULT_INITIAL_CAPACITY),
         )
         .ok_or_else(|| AgronaError::InvalidArgument("initial_capacity overflow".to_string()))?;
+        Self::validate_layouts(cap)?;
 
         Ok(Self {
             occupied: BitSet::new(cap),
             ctrl: vec![0u8; cap].into_boxed_slice(),
-            values: Self::alloc_uninit(cap),
+            values: alloc_uninit_slice(cap),
             load_factor,
-            resize_threshold: (cap as f32 * load_factor) as usize,
+            resize_threshold: ((cap as f32 * load_factor) as usize).max(1),
             size: 0,
             resize_notifier: None,
         })
     }
 
+    fn validate_layouts(cap: usize) -> Result<(), AgronaError> {
+        Layout::array::<u8>(cap)
+            .and_then(|_| Layout::array::<MaybeUninit<T>>(cap))
+            .map_err(|_| AgronaError::InvalidArgument("capacity layout overflow".to_string()))?;
+        Ok(())
+    }
+
+    /// Registers a callback invoked with `new_resize_threshold` whenever the set rehashes.
     pub fn set_resize_notifier<F>(&mut self, notifier: F)
     where
         F: FnMut(usize) + Send + Sync + 'static,
     {
         self.resize_notifier = Some(Box::new(notifier));
-    }
-
-    fn alloc_uninit(cap: usize) -> Box<[MaybeUninit<T>]> {
-        let mut v = Vec::with_capacity(cap);
-        unsafe { v.set_len(cap) };
-        v.into_boxed_slice()
     }
 
     #[inline]
@@ -83,24 +88,70 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     }
 
     #[inline]
-    fn find_slot_tagged<Q>(&self, value: &Q) -> (usize, bool, u8)
+    fn find_slot_tagged_hash<Q>(&self, value: &Q) -> (usize, bool, u8, u64)
     where
         T: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
         let mask = self.mask();
-        let (mut index, tag) = Hashing::hash_object_slot_and_tag(value, mask);
+        let hash = Hashing::hash_object_u64(value);
+        let (mut index, tag) = Hashing::slot_and_tag_from_u64(hash, mask);
         loop {
             // SAFETY: `index` is masked to `ctrl.len() - 1 == values.len() - 1`.
             let c = unsafe { *self.ctrl.get_unchecked(index) };
             if c == 0 {
-                return (index, false, tag);
+                return (index, false, tag, hash);
             }
-            if c == tag && unsafe { self.values.get_unchecked(index).assume_init_ref() }.borrow() == value {
-                return (index, true, tag);
+            if c == tag
+                && unsafe { self.values.get_unchecked(index).assume_init_ref() }.borrow() == value
+            {
+                return (index, true, tag, hash);
             }
             index = (index + 1) & mask;
         }
+    }
+
+    #[inline]
+    fn find_slot_tagged<Q>(&self, value: &Q) -> (usize, bool, u8)
+    where
+        T: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let (idx, found, tag, _) = self.find_slot_tagged_hash(value);
+        (idx, found, tag)
+    }
+
+    #[inline]
+    fn insert_vacant(&mut self, mut idx: usize, mut tag: u8, hash: u64, value: T) {
+        if self.size + 1 > self.resize_threshold {
+            self.increase_capacity();
+            let mask = self.mask();
+            let (mut dst, new_tag) = Hashing::slot_and_tag_from_u64(hash, mask);
+            while unsafe { *self.ctrl.get_unchecked(dst) } != 0 {
+                dst = (dst + 1) & mask;
+            }
+            idx = dst;
+            tag = new_tag;
+        }
+        unsafe {
+            *self.ctrl.get_unchecked_mut(idx) = tag;
+            self.values.get_unchecked_mut(idx).write(value);
+            self.occupied.set_unchecked(idx);
+        }
+        self.size += 1;
+    }
+
+    #[inline]
+    fn remove_at(&mut self, idx: usize) -> T {
+        let v = unsafe {
+            let v = self.values.get_unchecked(idx).assume_init_read();
+            *self.ctrl.get_unchecked_mut(idx) = 0;
+            self.occupied.clear_unchecked(idx);
+            v
+        };
+        self.size -= 1;
+        self.compact_chain(idx);
+        v
     }
 
     #[inline]
@@ -128,26 +179,11 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
 
     #[inline]
     pub fn add(&mut self, value: T) -> bool {
-        let (mut idx, found, mut tag) = self.find_slot_tagged(&value);
+        let (idx, found, tag, hash) = self.find_slot_tagged_hash(&value);
         if found {
             return false;
         }
-        let resized = self.size + 1 > self.resize_threshold;
-        if resized {
-            self.increase_capacity();
-            (idx, _, tag) = self.find_slot_tagged(&value);
-        }
-        unsafe {
-            *self.ctrl.get_unchecked_mut(idx) = tag;
-            self.values.get_unchecked_mut(idx).write(value);
-            self.occupied.set_unchecked(idx);
-        }
-        self.size += 1;
-        if resized {
-            if let Some(ref mut cb) = self.resize_notifier {
-                cb(self.resize_threshold);
-            }
-        }
+        self.insert_vacant(idx, tag, hash, value);
         true
     }
 
@@ -161,14 +197,7 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         if !found {
             return false;
         }
-        let v = unsafe {
-            let v = self.values.get_unchecked(idx).assume_init_read();
-            *self.ctrl.get_unchecked_mut(idx) = 0;
-            self.occupied.clear_unchecked(idx);
-            v
-        };
-        self.size -= 1;
-        self.compact_chain(idx);
+        let v = self.remove_at(idx);
         drop(v);
         true
     }
@@ -205,6 +234,12 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         if self.size == 0 {
             return;
         }
+        if !core::mem::needs_drop::<T>() {
+            self.ctrl.fill(0);
+            self.occupied.clear_all();
+            self.size = 0;
+            return;
+        }
         let mut cursor = 0usize;
         while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
             unsafe { *self.ctrl.get_unchecked_mut(idx) = 0 };
@@ -217,14 +252,9 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
-            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
-                ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
-            )
-            .expect("capacity overflow");
-            while ((new_cap as f32 * self.load_factor) as usize) < needed {
-                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-            }
+            let new_cap =
+                table_capacity_for(needed, self.load_factor, Self::DEFAULT_INITIAL_CAPACITY)
+                    .expect("capacity overflow");
             if new_cap > self.values.len() {
                 self.rehash(new_cap);
             }
@@ -232,14 +262,9 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = crate::collections::ceil_nonneg_usize((self.size as f64) / (self.load_factor as f64));
-        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
-            ideal.max(Self::DEFAULT_INITIAL_CAPACITY),
-        )
-        .expect("capacity overflow");
-        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
-            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-        }
+        let new_cap =
+            table_capacity_for(self.size, self.load_factor, Self::DEFAULT_INITIAL_CAPACITY)
+                .expect("capacity overflow");
         if new_cap < self.values.len() {
             self.rehash(new_cap);
         }
@@ -253,36 +278,55 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     }
 
     fn rehash(&mut self, new_capacity: usize) {
-        struct RehashGuard<T> {
+        Self::validate_layouts(new_capacity).expect("capacity layout overflow");
+        struct RehashGuard<'a, T: Eq + Hash> {
+            set: &'a mut ObjectHashSet<T>,
             occupied: BitSet,
             ctrl: Box<[u8]>,
             values: Box<[MaybeUninit<T>]>,
+            done: bool,
         }
-        impl<T> Drop for RehashGuard<T> {
+        impl<T: Eq + Hash> Drop for RehashGuard<'_, T> {
             fn drop(&mut self) {
-                let mut cursor = 0usize;
-                while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
-                    unsafe {
-                        let v = self.values.get_unchecked(idx).assume_init_read();
-                        drop(v);
+                if self.done {
+                    return;
+                }
+                if core::mem::needs_drop::<T>() {
+                    let mut cursor = 0usize;
+                    while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
+                        unsafe {
+                            let v = self.values.get_unchecked(idx).assume_init_read();
+                            drop(v);
+                        }
                     }
+                    self.set.clear();
+                } else {
+                    self.set.ctrl.fill(0);
+                    self.set.occupied.clear_all();
+                    self.set.size = 0;
                 }
             }
         }
 
-        let mut guard = RehashGuard::<T> {
-            occupied: BitSet::new(new_capacity),
-            ctrl: vec![0u8; new_capacity].into_boxed_slice(),
-            values: Self::alloc_uninit(new_capacity),
-        };
+        let occupied = BitSet::new(new_capacity);
+        let ctrl = vec![0u8; new_capacity].into_boxed_slice();
+        let values = alloc_uninit_slice(new_capacity);
         let mask = new_capacity - 1;
         let total_size = self.size;
         let mut cursor = 0usize;
 
-        while let Some(idx) = self.occupied.take_next_one(&mut cursor) {
-            unsafe { *self.ctrl.get_unchecked_mut(idx) = 0 };
-            self.size -= 1;
-            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+        let mut guard = RehashGuard {
+            set: self,
+            occupied,
+            ctrl,
+            values,
+            done: false,
+        };
+
+        while let Some(idx) = guard.set.occupied.take_next_one(&mut cursor) {
+            unsafe { *guard.set.ctrl.get_unchecked_mut(idx) = 0 };
+            guard.set.size -= 1;
+            let v = unsafe { guard.set.values.get_unchecked(idx).assume_init_read() };
             let (mut dst, tag) = Hashing::hash_object_slot_and_tag(&v, mask);
             while guard.ctrl[dst] != 0 {
                 dst = (dst + 1) & mask;
@@ -292,11 +336,17 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
             guard.occupied.set(dst);
         }
 
-        self.occupied = core::mem::replace(&mut guard.occupied, BitSet::new(0));
-        self.ctrl = core::mem::replace(&mut guard.ctrl, Box::new([]));
-        self.values = core::mem::replace(&mut guard.values, Box::new([]));
-        self.size = total_size;
-        self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
+        guard.set.occupied = core::mem::replace(&mut guard.occupied, BitSet::new(0));
+        guard.set.ctrl = core::mem::replace(&mut guard.ctrl, Box::new([]));
+        guard.set.values = core::mem::replace(&mut guard.values, Box::new([]));
+        guard.set.size = total_size;
+        guard.set.resize_threshold =
+            ((new_capacity as f32 * guard.set.load_factor) as usize).max(1);
+        guard.done = true;
+        let new_threshold = guard.set.resize_threshold;
+        if let Some(ref mut cb) = guard.set.resize_notifier {
+            cb(new_threshold);
+        }
     }
 
     pub fn retain<F: FnMut(&T) -> bool>(&mut self, mut predicate: F) -> bool {
@@ -309,31 +359,35 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         let stop = (0..len)
             .find(|&i| !self.occupied.get(i))
             .expect("open-addressing set always has an empty slot");
+        let mut remaining = self.size;
         for step in (1..len).rev() {
             let idx = (stop + step) & mask;
-            if unsafe { self.occupied.get_unchecked(idx) }
-                && !predicate(unsafe { self.values.get_unchecked(idx).assume_init_ref() })
-            {
-                let v = unsafe {
-                    let v = self.values.get_unchecked(idx).assume_init_read();
-                    *self.ctrl.get_unchecked_mut(idx) = 0;
-                    self.occupied.clear_unchecked(idx);
-                    v
-                };
-                self.size -= 1;
-                self.compact_chain(idx);
-                changed = true;
-                drop(v);
+            if unsafe { self.occupied.get_unchecked(idx) } {
+                remaining -= 1;
+                if !predicate(unsafe { self.values.get_unchecked(idx).assume_init_ref() }) {
+                    let v = self.remove_at(idx);
+                    changed = true;
+                    drop(v);
+                }
+                if remaining == 0 {
+                    break;
+                }
             }
         }
         changed
     }
 
     pub fn contains_all(&self, other: &Self) -> bool {
+        if other.len() > self.len() {
+            return false;
+        }
         other.iter().all(|v| self.contains(v))
     }
 
     pub fn remove_all(&mut self, other: &Self) -> bool {
+        if self.is_empty() || other.is_empty() {
+            return false;
+        }
         let mut changed = false;
         for v in other.iter() {
             changed |= self.remove(v);
@@ -345,9 +399,16 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
     where
         T: Clone,
     {
+        if other.is_empty() {
+            return false;
+        }
         let mut changed = false;
         for v in other.iter() {
-            changed |= self.add(v.clone());
+            let (idx, found, tag, hash) = self.find_slot_tagged_hash(v);
+            if !found {
+                self.insert_vacant(idx, tag, hash, v.clone());
+                changed = true;
+            }
         }
         changed
     }
@@ -360,8 +421,11 @@ impl<T: Eq + Hash> ObjectHashSet<T> {
         for v in self.iter() {
             if !other.contains(v) {
                 let d = diff.get_or_insert_with(|| {
-                    Self::with_capacity(self.size.max(Self::DEFAULT_INITIAL_CAPACITY), self.load_factor)
-                        .expect("valid set")
+                    Self::with_capacity(
+                        self.size.max(Self::DEFAULT_INITIAL_CAPACITY),
+                        self.load_factor,
+                    )
+                    .expect("valid set")
                 });
                 d.add(v.clone());
             }
@@ -406,10 +470,13 @@ impl<T: Eq + Hash> Default for ObjectHashSet<T> {
 
 impl<T: Eq + Hash> Drop for ObjectHashSet<T> {
     fn drop(&mut self) {
-        self.clear();
+        if core::mem::needs_drop::<T>() {
+            self.clear();
+        }
     }
 }
 
+/// Clones elements and capacity config; any registered resize notifier is reset to `None`.
 impl<T: Eq + Hash + Clone> Clone for ObjectHashSet<T> {
     fn clone(&self) -> Self {
         let mut cloned =
@@ -420,6 +487,9 @@ impl<T: Eq + Hash + Clone> Clone for ObjectHashSet<T> {
             cloned.values[idx].write(v);
             cloned.occupied.set(idx);
             cloned.size += 1;
+            if cloned.size == self.size {
+                break;
+            }
         }
         cloned
     }
@@ -462,15 +532,15 @@ impl<'a, T: Eq + Hash> Iterator for ObjectHashSetIter<'a, T> {
 }
 
 impl<T: Eq + Hash> ExactSizeIterator for ObjectHashSetIter<'_, T> {}
+impl<T: Eq + Hash> FusedIterator for ObjectHashSetIter<'_, T> {}
 
 impl<T: Eq + Hash> FromIterator<T> for ObjectHashSet<T> {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut set = Self::new();
-        if lower > 0 {
-            set.reserve(lower);
-        }
+        let cap = table_capacity_for(lower, DEFAULT_LOAD_FACTOR, Self::DEFAULT_INITIAL_CAPACITY)
+            .expect("capacity overflow");
+        let mut set = Self::with_capacity(cap, DEFAULT_LOAD_FACTOR).expect("valid set config");
         for item in iter {
             set.add(item);
         }
@@ -525,13 +595,16 @@ impl<T: Eq + Hash> Iterator for ObjectHashSetIntoIter<T> {
 }
 
 impl<T: Eq + Hash> ExactSizeIterator for ObjectHashSetIntoIter<T> {}
+impl<T: Eq + Hash> FusedIterator for ObjectHashSetIntoIter<T> {}
 
 impl<T: Eq + Hash> Drop for ObjectHashSetIntoIter<T> {
     fn drop(&mut self) {
-        while let Some(idx) = self.occupied.take_next_one(&mut self.word_cursor) {
-            self.remaining -= 1;
-            let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
-            drop(v);
+        if core::mem::needs_drop::<T>() {
+            while let Some(idx) = self.occupied.take_next_one(&mut self.word_cursor) {
+                self.remaining -= 1;
+                let v = unsafe { self.values.get_unchecked(idx).assume_init_read() };
+                drop(v);
+            }
         }
     }
 }

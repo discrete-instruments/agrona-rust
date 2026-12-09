@@ -74,7 +74,7 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
         if next.is_null() {
             return None;
         }
-        let item = (*next).value.get().read().assume_init_read();
+        let item = (*(*next).value.get()).assume_init_read();
         self.head.store(next, Ordering::Release);
         // SAFETY: `head` was the old stub and no producer can access it once `head` has moved.
         drop(Box::from_raw(head));
@@ -84,7 +84,9 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     /// Peeks at the head item on the single consumer thread.
     ///
     /// # Safety
-    /// Must only be called from at most one consumer thread concurrently.
+    /// Must only be called from at most one consumer thread concurrently, with no concurrent
+    /// `poll_unchecked` or `drain_unchecked`, and no dequeue may occur while the returned `&T`
+    /// remains live (nor may `&T` be shared across threads if `T: !Sync`).
     #[inline]
     pub unsafe fn peek_unchecked(&self) -> Option<&T> {
         let head = self.head.load(Ordering::Relaxed);
@@ -130,25 +132,32 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
     /// pointer once on completion (or panic).
     ///
     /// # Safety
-    /// Must only be called from at most one consumer thread concurrently.
+    /// Must only be called from at most one consumer thread concurrently, `consumer` must not
+    /// re-entrantly invoke consumer methods (`poll_unchecked`, `peek_unchecked`, `drain_unchecked`),
+    /// and for `T: !Sync` must not overlap across threads.
     pub unsafe fn drain_unchecked<F: FnMut(T)>(&self, mut consumer: F, limit: usize) -> usize {
         if limit == 0 {
             return 0;
         }
         struct HeadGuard<'a, T> {
             head_ptr: &'a AtomicPtr<Node<T>>,
+            initial_head: *mut Node<T>,
             curr: *mut Node<T>,
         }
         impl<T> Drop for HeadGuard<'_, T> {
             #[inline]
             fn drop(&mut self) {
-                self.head_ptr.store(self.curr, Ordering::Release);
+                if self.curr != self.initial_head {
+                    self.head_ptr.store(self.curr, Ordering::Release);
+                }
             }
         }
 
+        let initial_head = self.head.load(Ordering::Relaxed);
         let mut guard = HeadGuard {
             head_ptr: &self.head,
-            curr: self.head.load(Ordering::Relaxed),
+            initial_head,
+            curr: initial_head,
         };
         let mut count = 0usize;
         while count < limit {
@@ -156,7 +165,7 @@ impl<T> ManyToOneConcurrentLinkedQueue<T> {
             if next.is_null() {
                 break;
             }
-            let item = (*next).value.get().read().assume_init_read();
+            let item = (*(*next).value.get()).assume_init_read();
             let old = guard.curr;
             guard.curr = next;
             drop(Box::from_raw(old));
@@ -235,9 +244,17 @@ impl<T> Drop for ManyToOneConcurrentLinkedQueue<T> {
 }
 
 /// Cloneable thread-safe multi-producer handle for [`ManyToOneConcurrentLinkedQueue`].
-#[derive(Clone)]
 pub struct LinkedMpscProducer<T> {
     inner: Arc<ManyToOneConcurrentLinkedQueue<T>>,
+}
+
+impl<T> Clone for LinkedMpscProducer<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<T> LinkedMpscProducer<T> {

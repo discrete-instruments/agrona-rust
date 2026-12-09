@@ -1,10 +1,11 @@
-use alloc::alloc::{alloc_zeroed, Layout};
+use alloc::alloc::Layout;
 use alloc::{boxed::Box, string::ToString, vec};
 use core::fmt;
+use core::iter::FusedIterator;
 
 use crate::bit_util::BitUtil;
 use crate::collections::hashing::DEFAULT_LOAD_FACTOR;
-use crate::collections::{validate_load_factor, PrimitiveInt};
+use crate::collections::{table_capacity_for, validate_load_factor, PrimitiveInt};
 use crate::error::AgronaError;
 
 /// Open-addressing, linear-probing primitive-to-primitive hash map with inline `(K, V)` pairs
@@ -46,10 +47,11 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
         let cap = BitUtil::find_next_positive_power_of_two_usize(
             initial_capacity.max(Self::MIN_CAPACITY),
         )
+        .filter(|&c| Layout::array::<(K, V)>(c).is_ok())
         .ok_or_else(|| AgronaError::InvalidArgument("initial_capacity overflow".to_string()))?;
 
-        let entries = Self::alloc_entries(cap, missing_value);
-        let resize_threshold = (cap as f32 * load_factor) as usize;
+        let entries = vec![(K::ZERO, missing_value); cap].into_boxed_slice();
+        let resize_threshold = ((cap as f32 * load_factor) as usize).max(1);
 
         Ok(Self {
             entries,
@@ -58,18 +60,6 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
             resize_threshold,
             size: 0,
         })
-    }
-
-    fn alloc_entries(capacity: usize, missing_value: V) -> Box<[(K, V)]> {
-        if missing_value == V::ZERO {
-            let layout = Layout::array::<(K, V)>(capacity).expect("map layout overflow");
-            // SAFETY: `(K, V)` are plain integers where all-zeros is valid (`0, 0`).
-            let ptr = unsafe { alloc_zeroed(layout) as *mut (K, V) };
-            assert!(!ptr.is_null(), "OOM allocating Prim2PrimHashMap");
-            unsafe { Box::from_raw(core::ptr::slice_from_raw_parts_mut(ptr, capacity)) }
-        } else {
-            vec![(K::ZERO, missing_value); capacity].into_boxed_slice()
-        }
     }
 
     #[inline]
@@ -147,10 +137,31 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
     }
 
     pub fn contains_value(&self, value: V) -> bool {
-        if value == self.missing_value {
+        if self.size == 0 || value == self.missing_value {
             return false;
         }
         self.entries.iter().any(|&(_, v)| v == value)
+    }
+
+    #[inline]
+    fn insert_vacant(&mut self, mut index: usize, key: K, value: V) {
+        if self.size + 1 > self.resize_threshold {
+            self.increase_capacity();
+            let mask = self.mask();
+            index = key.hash_masked(mask);
+            while unsafe { self.entries.get_unchecked(index).1 } != self.missing_value {
+                index = (index + 1) & mask;
+            }
+        }
+        unsafe { *self.entries.get_unchecked_mut(index) = (key, value) };
+        self.size += 1;
+    }
+
+    #[inline]
+    fn remove_at(&mut self, index: usize) {
+        unsafe { self.entries.get_unchecked_mut(index).1 = self.missing_value };
+        self.size -= 1;
+        self.compact_chain(index);
     }
 
     /// Inserts `(key, value)` returning previous value (`None` if absent).
@@ -176,23 +187,14 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
 
     #[inline]
     fn put_inner(&mut self, key: K, value: V) -> Option<V> {
-        let mut mask = self.mask();
+        let mask = self.mask();
         let mut index = key.hash_masked(mask);
 
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
             let (k, v) = unsafe { *self.entries.get_unchecked(index) };
             if v == self.missing_value {
-                if self.size + 1 > self.resize_threshold {
-                    self.increase_capacity();
-                    mask = self.mask();
-                    index = key.hash_masked(mask);
-                    while unsafe { self.entries.get_unchecked(index).1 } != self.missing_value {
-                        index = (index + 1) & mask;
-                    }
-                }
-                unsafe { *self.entries.get_unchecked_mut(index) = (key, value) };
-                self.size += 1;
+                self.insert_vacant(index, key, value);
                 return None;
             }
             if k == key {
@@ -208,22 +210,13 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
             value != self.missing_value,
             "cannot accept missing_value as a mapped value"
         );
-        let mut mask = self.mask();
+        let mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
             let (k, v) = unsafe { *self.entries.get_unchecked(index) };
             if v == self.missing_value {
-                if self.size + 1 > self.resize_threshold {
-                    self.increase_capacity();
-                    mask = self.mask();
-                    index = key.hash_masked(mask);
-                    while unsafe { self.entries.get_unchecked(index).1 } != self.missing_value {
-                        index = (index + 1) & mask;
-                    }
-                }
-                unsafe { *self.entries.get_unchecked_mut(index) = (key, value) };
-                self.size += 1;
+                self.insert_vacant(index, key, value);
                 return None;
             }
             if k == key {
@@ -234,7 +227,10 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
     }
 
     pub fn replace(&mut self, key: K, value: V) -> Option<V> {
-        assert!(value != self.missing_value);
+        assert!(
+            value != self.missing_value,
+            "cannot accept missing_value as a mapped value"
+        );
         let mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
@@ -252,7 +248,10 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
     }
 
     pub fn replace_if(&mut self, key: K, old_value: V, new_value: V) -> bool {
-        assert!(new_value != self.missing_value);
+        assert!(
+            new_value != self.missing_value,
+            "cannot accept missing_value as a mapped value"
+        );
         if old_value == self.missing_value {
             return false;
         }
@@ -276,7 +275,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
     }
 
     pub fn compute_if_absent<F: FnOnce(K) -> V>(&mut self, key: K, mapping_fn: F) -> Option<V> {
-        let mut mask = self.mask();
+        let mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
@@ -284,16 +283,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
             if v == self.missing_value {
                 let new_val = mapping_fn(key);
                 if new_val != self.missing_value {
-                    if self.size + 1 > self.resize_threshold {
-                        self.increase_capacity();
-                        mask = self.mask();
-                        index = key.hash_masked(mask);
-                        while unsafe { self.entries.get_unchecked(index).1 } != self.missing_value {
-                            index = (index + 1) & mask;
-                        }
-                    }
-                    unsafe { *self.entries.get_unchecked_mut(index) = (key, new_val) };
-                    self.size += 1;
+                    self.insert_vacant(index, key, new_val);
                     return Some(new_val);
                 }
                 return None;
@@ -323,12 +313,9 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
                 if new_val != self.missing_value {
                     unsafe { self.entries.get_unchecked_mut(index).1 = new_val };
                     return Some(new_val);
-                } else {
-                    unsafe { self.entries.get_unchecked_mut(index).1 = self.missing_value };
-                    self.size -= 1;
-                    self.compact_chain(index);
-                    return None;
                 }
+                self.remove_at(index);
+                return None;
             }
             index = (index + 1) & mask;
         }
@@ -339,7 +326,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
         key: K,
         remapping_fn: F,
     ) -> Option<V> {
-        let mut mask = self.mask();
+        let mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
@@ -347,19 +334,11 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
             if v == self.missing_value {
                 return match remapping_fn(key, None) {
                     Some(new_val) => {
-                        assert!(new_val != self.missing_value);
-                        if self.size + 1 > self.resize_threshold {
-                            self.increase_capacity();
-                            mask = self.mask();
-                            index = key.hash_masked(mask);
-                            while unsafe { self.entries.get_unchecked(index).1 }
-                                != self.missing_value
-                            {
-                                index = (index + 1) & mask;
-                            }
-                        }
-                        unsafe { *self.entries.get_unchecked_mut(index) = (key, new_val) };
-                        self.size += 1;
+                        assert!(
+                            new_val != self.missing_value,
+                            "cannot accept missing_value as a mapped value"
+                        );
+                        self.insert_vacant(index, key, new_val);
                         Some(new_val)
                     }
                     None => None,
@@ -368,14 +347,15 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
             if k == key {
                 return match remapping_fn(key, Some(v)) {
                     Some(new_val) => {
-                        assert!(new_val != self.missing_value);
+                        assert!(
+                            new_val != self.missing_value,
+                            "cannot accept missing_value as a mapped value"
+                        );
                         unsafe { self.entries.get_unchecked_mut(index).1 = new_val };
                         Some(new_val)
                     }
                     None => {
-                        unsafe { self.entries.get_unchecked_mut(index).1 = self.missing_value };
-                        self.size -= 1;
-                        self.compact_chain(index);
+                        self.remove_at(index);
                         None
                     }
                 };
@@ -390,36 +370,31 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
         value: V,
         remapping_fn: F,
     ) -> Option<V> {
-        assert!(value != self.missing_value);
-        let mut mask = self.mask();
+        assert!(
+            value != self.missing_value,
+            "cannot accept missing_value as a mapped value"
+        );
+        let mask = self.mask();
         let mut index = key.hash_masked(mask);
         loop {
             // SAFETY: `index` is masked to `entries.len() - 1`.
             let (k, v) = unsafe { *self.entries.get_unchecked(index) };
             if v == self.missing_value {
-                if self.size + 1 > self.resize_threshold {
-                    self.increase_capacity();
-                    mask = self.mask();
-                    index = key.hash_masked(mask);
-                    while unsafe { self.entries.get_unchecked(index).1 } != self.missing_value {
-                        index = (index + 1) & mask;
-                    }
-                }
-                unsafe { *self.entries.get_unchecked_mut(index) = (key, value) };
-                self.size += 1;
+                self.insert_vacant(index, key, value);
                 return Some(value);
             }
             if k == key {
                 return match remapping_fn(v, value) {
                     Some(new_val) => {
-                        assert!(new_val != self.missing_value);
+                        assert!(
+                            new_val != self.missing_value,
+                            "cannot accept missing_value as a mapped value"
+                        );
                         unsafe { self.entries.get_unchecked_mut(index).1 = new_val };
                         Some(new_val)
                     }
                     None => {
-                        unsafe { self.entries.get_unchecked_mut(index).1 = self.missing_value };
-                        self.size -= 1;
-                        self.compact_chain(index);
+                        self.remove_at(index);
                         None
                     }
                 };
@@ -439,9 +414,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
                 return None;
             }
             if k == key {
-                unsafe { self.entries.get_unchecked_mut(index).1 = self.missing_value };
-                self.size -= 1;
-                self.compact_chain(index);
+                self.remove_at(index);
                 return Some(v);
             }
             index = (index + 1) & mask;
@@ -462,9 +435,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
             }
             if k == key {
                 if v == value {
-                    unsafe { self.entries.get_unchecked_mut(index).1 = self.missing_value };
-                    self.size -= 1;
-                    self.compact_chain(index);
+                    self.remove_at(index);
                     return true;
                 }
                 return false;
@@ -484,24 +455,40 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
             .iter()
             .position(|&(_, v)| v == self.missing_value)
             .expect("open-addressing table always has an empty slot");
+        let mut remaining = self.size;
         for step in (1..len).rev() {
+            if remaining == 0 {
+                break;
+            }
             let idx = (stop + step) & mask;
             // SAFETY: `idx` is masked to `entries.len() - 1`.
             let (k, v) = unsafe { *self.entries.get_unchecked(idx) };
-            if v != self.missing_value && !predicate(k, v) {
-                unsafe { self.entries.get_unchecked_mut(idx).1 = self.missing_value };
-                self.size -= 1;
-                self.compact_chain(idx);
+            if v != self.missing_value {
+                remaining -= 1;
+                if !predicate(k, v) {
+                    self.remove_at(idx);
+                }
             }
         }
     }
 
     pub fn replace_all<F: FnMut(K, V) -> V>(&mut self, mut function: F) {
+        let mut remaining = self.size;
+        if remaining == 0 {
+            return;
+        }
         for slot in self.entries.iter_mut() {
             if slot.1 != self.missing_value {
                 let new_val = function(slot.0, slot.1);
-                assert!(new_val != self.missing_value);
+                assert!(
+                    new_val != self.missing_value,
+                    "cannot accept missing_value as a mapped value"
+                );
                 slot.1 = new_val;
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
             }
         }
     }
@@ -530,9 +517,7 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
 
     pub fn clear(&mut self) {
         if self.size > 0 {
-            for slot in self.entries.iter_mut() {
-                slot.1 = self.missing_value;
-            }
+            self.entries.fill((K::ZERO, self.missing_value));
             self.size = 0;
         }
     }
@@ -540,14 +525,8 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
     pub fn reserve(&mut self, additional: usize) {
         let needed = self.size.saturating_add(additional);
         if needed > self.resize_threshold {
-            let ideal = crate::collections::ceil_nonneg_usize((needed as f64) / (self.load_factor as f64));
-            let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(
-                ideal.max(Self::MIN_CAPACITY),
-            )
-            .expect("capacity overflow");
-            while ((new_cap as f32 * self.load_factor) as usize) < needed {
-                new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-            }
+            let new_cap = table_capacity_for(needed, self.load_factor, Self::MIN_CAPACITY)
+                .expect("capacity overflow");
             if new_cap > self.entries.len() {
                 self.rehash(new_cap);
             }
@@ -555,12 +534,8 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
     }
 
     pub fn compact(&mut self) {
-        let ideal = crate::collections::ceil_nonneg_usize((self.size as f64) / (self.load_factor as f64));
-        let mut new_cap = BitUtil::find_next_positive_power_of_two_usize(ideal.max(Self::MIN_CAPACITY))
+        let new_cap = table_capacity_for(self.size, self.load_factor, Self::MIN_CAPACITY)
             .expect("capacity overflow");
-        while ((new_cap as f32 * self.load_factor) as usize) < self.size {
-            new_cap = new_cap.checked_shl(1).expect("capacity overflow");
-        }
         if new_cap < self.entries.len() {
             self.rehash(new_cap);
         }
@@ -569,50 +544,59 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Prim2PrimHashMap<K, V> {
     #[cold]
     #[inline(never)]
     fn increase_capacity(&mut self) {
-        let new_cap = self.entries.len().checked_shl(1).expect("capacity overflow");
+        let new_cap = self
+            .entries
+            .len()
+            .checked_shl(1)
+            .expect("capacity overflow");
         self.rehash(new_cap);
     }
 
     fn rehash(&mut self, new_capacity: usize) {
-        let mut new_entries = Self::alloc_entries(new_capacity, self.missing_value);
-        let mask = new_capacity - 1;
-        for &(k, v) in self.entries.iter() {
-            if v != self.missing_value {
-                let mut idx = k.hash_masked(mask);
-                while new_entries[idx].1 != self.missing_value {
-                    idx = (idx + 1) & mask;
+        assert!(
+            Layout::array::<(K, V)>(new_capacity).is_ok(),
+            "capacity layout overflow"
+        );
+        let mut new_entries = vec![(K::ZERO, self.missing_value); new_capacity].into_boxed_slice();
+        if self.size > 0 {
+            let mask = new_capacity - 1;
+            let mut remaining = self.size;
+            for &(k, v) in self.entries.iter() {
+                if v != self.missing_value {
+                    let mut idx = k.hash_masked(mask);
+                    while unsafe { new_entries.get_unchecked(idx).1 } != self.missing_value {
+                        idx = (idx + 1) & mask;
+                    }
+                    unsafe { *new_entries.get_unchecked_mut(idx) = (k, v) };
+                    remaining -= 1;
+                    if remaining == 0 {
+                        break;
+                    }
                 }
-                new_entries[idx] = (k, v);
             }
         }
         self.entries = new_entries;
-        self.resize_threshold = (new_capacity as f32 * self.load_factor) as usize;
+        self.resize_threshold = ((new_capacity as f32 * self.load_factor) as usize).max(1);
     }
 
     pub fn min_value(&self) -> Option<V> {
-        let mut min: Option<V> = None;
-        for &(_, v) in self.entries.iter() {
-            if v != self.missing_value {
-                min = Some(match min {
-                    Some(cur) if cur <= v => cur,
-                    _ => v,
-                });
-            }
+        if self.size == 0 {
+            return None;
         }
-        min
+        self.entries
+            .iter()
+            .filter_map(|&(_, v)| (v != self.missing_value).then_some(v))
+            .min()
     }
 
     pub fn max_value(&self) -> Option<V> {
-        let mut max: Option<V> = None;
-        for &(_, v) in self.entries.iter() {
-            if v != self.missing_value {
-                max = Some(match max {
-                    Some(cur) if cur >= v => cur,
-                    _ => v,
-                });
-            }
+        if self.size == 0 {
+            return None;
         }
-        max
+        self.entries
+            .iter()
+            .filter_map(|&(_, v)| (v != self.missing_value).then_some(v))
+            .max()
     }
 
     #[inline]
@@ -708,15 +692,16 @@ impl<K: PrimitiveInt, V: PrimitiveInt> Iterator for Prim2PrimIter<'_, K, V> {
 }
 
 impl<K: PrimitiveInt, V: PrimitiveInt> ExactSizeIterator for Prim2PrimIter<'_, K, V> {}
+impl<K: PrimitiveInt, V: PrimitiveInt> FusedIterator for Prim2PrimIter<'_, K, V> {}
 
 impl<K: PrimitiveInt, V: PrimitiveInt> FromIterator<(K, V)> for Prim2PrimHashMap<K, V> {
     fn from_iter<I: IntoIterator<Item = (K, V)>>(iter: I) -> Self {
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut map = Self::default();
-        if lower > 0 {
-            map.reserve(lower);
-        }
+        let cap = table_capacity_for(lower, DEFAULT_LOAD_FACTOR, Self::MIN_CAPACITY)
+            .expect("capacity overflow");
+        let mut map = Self::with_capacity(cap, DEFAULT_LOAD_FACTOR, V::DEFAULT_NULL_VALUE)
+            .expect("valid map config");
         for (k, v) in iter {
             map.put(k, v);
         }

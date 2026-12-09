@@ -75,8 +75,8 @@ const INT_DIGITS: [u64; 32] = {
             smallest_log10 += 1;
         }
         if i < 31 {
-            table[i - 1] =
-                (1u64 << 32) - (LONG_POW_10[smallest_log10] as u64) + ((smallest_log10 as u64) << 32);
+            table[i - 1] = (1u64 << 32) - (LONG_POW_10[smallest_log10] as u64)
+                + ((smallest_log10 as u64) << 32);
         } else {
             table[i - 1] = (smallest_log10 as u64) << 32;
         }
@@ -139,9 +139,6 @@ impl AsciiEncoding {
     /// Counts decimal digits in a `u64` (returns `1` for `0`).
     #[inline]
     pub fn digit_count_u64(value: u64) -> usize {
-        if value >= 10_000_000_000_000_000_000 {
-            return 20;
-        }
         let floor_log2 = (63 ^ (value | 1).leading_zeros()) as usize;
         ((LONG_DIGITS[floor_log2].wrapping_add(value >> (floor_log2 >> 2))) >> 52) as usize
     }
@@ -213,7 +210,9 @@ impl AsciiEncoding {
         val = val.wrapping_mul(10).wrapping_add(val >> 8);
         val = ((val & 0x0000_00FF_0000_00FF)
             .wrapping_mul(0x000F_4240_0000_0064)
-            .wrapping_add(((val >> 16) & 0x0000_00FF_0000_00FF).wrapping_mul(0x0000_2710_0000_0001)))
+            .wrapping_add(
+                ((val >> 16) & 0x0000_00FF_0000_00FF).wrapping_mul(0x0000_2710_0000_0001),
+            ))
             >> 32;
         val as u32
     }
@@ -365,10 +364,7 @@ impl AsciiEncoding {
     }
 
     #[inline]
-    fn parse_positive_int_ascii(
-        bytes: &[u8],
-        start: usize,
-    ) -> Result<i32, AsciiNumberFormatError> {
+    fn parse_positive_int_ascii(bytes: &[u8], start: usize) -> Result<i32, AsciiNumberFormatError> {
         let end = bytes.len();
         let mut i = start;
         let mut tally: i32 = 0;
@@ -471,11 +467,7 @@ impl AsciiEncoding {
                 tally
             })
         } else if negative {
-            let tally = Self::parse_long_ascii_overflow_check(
-                bytes,
-                &LONG_MIN_VALUE_DIGITS,
-                i,
-            )?;
+            let tally = Self::parse_long_ascii_overflow_check(bytes, &LONG_MIN_VALUE_DIGITS, i)?;
             Ok(tally.wrapping_neg())
         } else {
             Self::parse_long_ascii_overflow_check(bytes, &LONG_MAX_VALUE_DIGITS, i)
@@ -624,18 +616,30 @@ impl AsciiEncoding {
             dst[..MIN_INTEGER_VALUE.len()].copy_from_slice(MIN_INTEGER_VALUE);
             return MIN_INTEGER_VALUE.len();
         }
-        if value < 0 {
+        let (prefix_len, abs_val) = if value < 0 {
             dst[0] = MINUS_SIGN;
-            1 + Self::write_natural_int_ascii(&mut dst[1..], -value)
+            (1, -value)
         } else {
-            Self::write_natural_int_ascii(dst, value)
+            (0, value)
+        };
+        let digit_count = Self::digit_count_i32(abs_val);
+        let total = prefix_len + digit_count;
+        assert!(dst.len() >= total, "dst too small for integer");
+        // SAFETY: `abs_val > 0` and `dst.len() >= prefix_len + digit_count`.
+        unsafe {
+            Self::write_positive_int_digits_unchecked(
+                dst.as_mut_ptr().add(prefix_len),
+                digit_count,
+                abs_val,
+            );
         }
+        total
     }
 
     /// Writes a non-negative `i32` into `dst` and returns the byte count written.
     #[inline]
     pub fn write_natural_int_ascii(dst: &mut [u8], value: i32) -> usize {
-        debug_assert!(value >= 0);
+        assert!(value >= 0, "natural value must be >= 0: {value}");
         if value == 0 {
             dst[0] = ZERO;
             return 1;
@@ -686,7 +690,7 @@ impl AsciiEncoding {
         }
         if value >= 10 {
             let r = (value as usize) << 1;
-            core::ptr::copy_nonoverlapping(digits_ptr.add(r), ptr.add(i - 2), 2);
+            core::ptr::copy_nonoverlapping(digits_ptr.add(r), ptr, 2);
         } else {
             *ptr = ZERO + value as u8;
         }
@@ -702,32 +706,26 @@ impl AsciiEncoding {
                 "natural value must be >= 0: {value}"
             )));
         }
-        let mut remainder = value;
-        let mut i = dst.len();
-        let ptr = dst.as_mut_ptr();
-        let digits_ptr = ASCII_DIGITS.as_ptr();
-        while i >= 2 && remainder >= 10 {
-            let q = remainder / 100;
-            let r = ((remainder - q * 100) as usize) << 1;
-            i -= 2;
-            // SAFETY: `i + 2 <= dst.len()` and `r <= 198`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(digits_ptr.add(r), ptr.add(i), 2);
-            }
-            remainder = q;
-        }
-        while i > 0 {
-            i -= 1;
-            let q = remainder / 10;
-            let r = remainder - q * 10;
-            dst[i] = ZERO + r as u8;
-            remainder = q;
-        }
-        if remainder != 0 {
+        let needed = if value == 0 {
+            1
+        } else {
+            Self::digit_count_i32(value)
+        };
+        if dst.len() < needed {
             return Err(AsciiNumberFormatError::new(format!(
                 "cannot write {value} into {} bytes",
                 dst.len()
             )));
+        }
+        let pad = dst.len() - needed;
+        dst[..pad].fill(ZERO);
+        if value == 0 {
+            dst[pad] = ZERO;
+        } else {
+            // SAFETY: `value > 0`, `pad + needed == dst.len()`.
+            unsafe {
+                Self::write_positive_int_digits_unchecked(dst.as_mut_ptr().add(pad), needed, value);
+            }
         }
         Ok(())
     }
@@ -772,12 +770,24 @@ impl AsciiEncoding {
             dst[..MIN_LONG_VALUE.len()].copy_from_slice(MIN_LONG_VALUE);
             return MIN_LONG_VALUE.len();
         }
-        if value < 0 {
+        let (prefix_len, abs_val) = if value < 0 {
             dst[0] = MINUS_SIGN;
-            1 + Self::write_natural_long_ascii(&mut dst[1..], -value)
+            (1, -value)
         } else {
-            Self::write_natural_long_ascii(dst, value)
+            (0, value)
+        };
+        let digit_count = Self::digit_count_i64(abs_val);
+        let total = prefix_len + digit_count;
+        assert!(dst.len() >= total, "dst too small for long");
+        // SAFETY: `abs_val > 0` and `dst.len() >= prefix_len + digit_count`.
+        unsafe {
+            Self::write_positive_long_digits_unchecked(
+                dst.as_mut_ptr().add(prefix_len),
+                digit_count,
+                abs_val,
+            );
         }
+        total
     }
 
     /// Writes a positive `i64` into `dst` (which must have length `digit_count_i64(value)`).
@@ -825,7 +835,7 @@ impl AsciiEncoding {
     /// Writes a non-negative `i64` into `dst` and returns the byte count written.
     #[inline]
     pub fn write_natural_long_ascii(dst: &mut [u8], value: i64) -> usize {
-        debug_assert!(value >= 0);
+        assert!(value >= 0, "natural value must be >= 0: {value}");
         if value == 0 {
             dst[0] = ZERO;
             return 1;

@@ -131,8 +131,13 @@ impl SleepingIdleStrategy {
 
     #[inline]
     pub const fn with_duration(duration: Duration) -> Self {
+        let nanos = duration.as_nanos();
         Self {
-            sleep_period_ns: duration.as_nanos() as u64,
+            sleep_period_ns: if nanos > u64::MAX as u128 {
+                u64::MAX
+            } else {
+                nanos as u64
+            },
         }
     }
 }
@@ -208,7 +213,9 @@ impl IdleStrategy for SleepingMillisIdleStrategy {
 
     #[inline]
     fn idle_once(&mut self) {
-        thread::sleep(Duration::from_millis(self.sleep_period_ms));
+        if self.sleep_period_ms > 0 {
+            thread::park_timeout(Duration::from_millis(self.sleep_period_ms));
+        }
     }
 
     #[inline]
@@ -271,6 +278,11 @@ impl BackoffIdleStrategy {
         min_park_period_ns: u64,
         max_park_period_ns: u64,
     ) -> Self {
+        let min_park_period_ns = if min_park_period_ns > max_park_period_ns {
+            max_park_period_ns
+        } else {
+            min_park_period_ns
+        };
         Self {
             max_spins,
             max_yields,
@@ -312,18 +324,18 @@ impl IdleStrategy for BackoffIdleStrategy {
         match self.inner.state {
             BackoffState::NotIdle => {
                 self.inner.state = BackoffState::Spinning;
-                self.inner.spins += 1;
+                self.inner.spins = self.inner.spins.saturating_add(1);
             }
             BackoffState::Spinning => {
                 ThreadHints::on_spin_wait();
-                self.inner.spins += 1;
+                self.inner.spins = self.inner.spins.saturating_add(1);
                 if self.inner.spins > self.max_spins {
                     self.inner.state = BackoffState::Yielding;
                     self.inner.yields = 0;
                 }
             }
             BackoffState::Yielding => {
-                self.inner.yields += 1;
+                self.inner.yields = self.inner.yields.saturating_add(1);
                 if self.inner.yields > self.max_yields {
                     self.inner.state = BackoffState::Parking;
                     self.inner.park_period_ns = self.min_park_period_ns;

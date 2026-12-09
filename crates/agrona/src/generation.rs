@@ -1,8 +1,44 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Write};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+fn validate_path_segment(segment: &str, label: &str) -> io::Result<()> {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {label}: {segment:?}"),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_relative_subpath(rel: &str, label: &str) -> io::Result<PathBuf> {
+    if rel.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid {label}: {rel:?}"),
+        ));
+    }
+    let mut out = PathBuf::new();
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("path traversal/absolute component rejected in {label}: {rel:?}"),
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
 
 /// Abstraction for managing code-generation outputs matching `org.agrona.generation.OutputManager`.
 pub trait OutputManager {
@@ -34,6 +70,7 @@ impl PackageOutputManager {
         let mut dir = base_dir.as_ref().to_path_buf();
         if !package_name.is_empty() {
             for part in package_name.split('.') {
+                validate_path_segment(part, "package segment")?;
                 dir.push(part);
             }
         }
@@ -49,6 +86,7 @@ impl PackageOutputManager {
 
 impl OutputManager for PackageOutputManager {
     fn create_output(&mut self, name: &str) -> io::Result<Box<dyn Write>> {
+        validate_path_segment(name, "output name")?;
         let path = self.output_dir.join(format!("{name}.java"));
         let file = File::create(path)?;
         Ok(Box::new(BufWriter::new(file)))
@@ -71,29 +109,46 @@ pub struct StringWriterOutputManager {
 struct ClosingStringWriter {
     fqn: String,
     buf: Vec<u8>,
+    flushed: bool,
+    failed_utf8: bool,
     state: Arc<Mutex<StringWriterState>>,
 }
 
 impl Write for ClosingStringWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.flushed = false;
+        self.failed_utf8 = false;
         self.buf.extend_from_slice(data);
         Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let text = String::from_utf8(self.buf.clone())
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        let mut st = self.state.lock().expect("poisoned StringWriterOutputManager");
+        if self.flushed {
+            return Ok(());
+        }
+        let text = match core::str::from_utf8(&self.buf) {
+            Ok(s) => s.to_owned(),
+            Err(e) => {
+                self.failed_utf8 = true;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, e));
+            }
+        };
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.sources.insert(self.fqn.clone(), text);
+        self.flushed = true;
+        self.failed_utf8 = false;
         Ok(())
     }
 }
 
 impl Drop for ClosingStringWriter {
     fn drop(&mut self) {
-        let text = String::from_utf8_lossy(&self.buf).into_owned();
-        let mut st = self.state.lock().expect("poisoned StringWriterOutputManager");
-        st.sources.insert(self.fqn.clone(), text);
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.flushed && !self.failed_utf8 {
+            if let Ok(text) = String::from_utf8(core::mem::take(&mut self.buf)) {
+                st.sources.insert(core::mem::take(&mut self.fqn), text);
+            }
+        }
         if let Some(initial) = st.initial_package_name.clone() {
             st.package_name = initial;
         }
@@ -105,25 +160,21 @@ impl StringWriterOutputManager {
         Self::default()
     }
 
+    #[inline]
+    fn lock_state(&self) -> MutexGuard<'_, StringWriterState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn get_source(&self, name: &str) -> Option<String> {
-        self.state
-            .lock()
-            .expect("poisoned StringWriterOutputManager")
-            .sources
-            .get(name)
-            .cloned()
+        self.lock_state().sources.get(name).cloned()
     }
 
     pub fn get_sources(&self) -> HashMap<String, String> {
-        self.state
-            .lock()
-            .expect("poisoned StringWriterOutputManager")
-            .sources
-            .clone()
+        self.lock_state().sources.clone()
     }
 
     pub fn clear(&self) {
-        let mut st = self.state.lock().expect("poisoned StringWriterOutputManager");
+        let mut st = self.lock_state();
         st.initial_package_name = None;
         st.package_name.clear();
         st.sources.clear();
@@ -132,7 +183,7 @@ impl StringWriterOutputManager {
 
 impl OutputManager for StringWriterOutputManager {
     fn create_output(&mut self, name: &str) -> io::Result<Box<dyn Write>> {
-        let st = self.state.lock().expect("poisoned StringWriterOutputManager");
+        let st = self.lock_state();
         let fqn = if st.package_name.is_empty() {
             name.to_string()
         } else {
@@ -142,6 +193,8 @@ impl OutputManager for StringWriterOutputManager {
         Ok(Box::new(ClosingStringWriter {
             fqn,
             buf: Vec::new(),
+            flushed: false,
+            failed_utf8: false,
             state: Arc::clone(&self.state),
         }))
     }
@@ -149,7 +202,7 @@ impl OutputManager for StringWriterOutputManager {
 
 impl DynamicPackageOutputManager for StringWriterOutputManager {
     fn set_package_name(&mut self, package_name: &str) {
-        let mut st = self.state.lock().expect("poisoned StringWriterOutputManager");
+        let mut st = self.lock_state();
         if st.initial_package_name.is_none() {
             st.initial_package_name = Some(package_name.to_string());
         }
@@ -206,10 +259,12 @@ impl SpecialisationGenerator {
         src_dir: &Path,
         dst_dir: &Path,
     ) -> io::Result<()> {
+        let pkg_subpath = validate_relative_subpath(package_name, "package_name")?;
+        validate_path_segment(src_class_name, "src_class_name")?;
         let input_path = src_dir
-            .join(package_name)
+            .join(&pkg_subpath)
             .join(format!("{src_class_name}.java"));
-        let output_dir = dst_dir.join(package_name);
+        let output_dir = dst_dir.join(&pkg_subpath);
         fs::create_dir_all(&output_dir)?;
 
         let content = fs::read_to_string(&input_path)?;
@@ -217,6 +272,7 @@ impl SpecialisationGenerator {
 
         for sub in substitutions {
             let out_name = sub.substitute(src_class_name);
+            validate_path_segment(&out_name, "substituted class name")?;
             let out_path = output_dir.join(format!("{out_name}.java"));
             let mut out = String::with_capacity(content.len());
             for line in &lines {

@@ -1,14 +1,25 @@
-use std::convert::Infallible;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::convert::Infallible;
 use core::time::Duration;
-use std::fs::{self, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
+use std::time::Instant;
 
-use crate::buffer::{AtomicBuffer, DirectBuffer, UnsafeBuffer};
+use crate::buffer::{AtomicBuffer, UnsafeBuffer};
 use crate::error::{AgronaError, Closeable};
 use crate::io_util::{IoUtil, MapMode, MappedFile};
+
+#[derive(Debug)]
+enum MarkFileBacking {
+    Mapped(MappedFile),
+    Raw {
+        buffer: UnsafeBuffer,
+        read_only: bool,
+    },
+    Closed,
+}
 
 /// Shared-memory mark file used to detect active instances and signal readiness across processes,
 /// matching `org.agrona.MarkFile`.
@@ -17,9 +28,8 @@ pub struct MarkFile {
     version_field_offset: usize,
     timestamp_field_offset: usize,
     mark_file: PathBuf,
-    mapped: Option<MappedFile>,
-    buffer: UnsafeBuffer,
-    is_closed: AtomicBool,
+    backing: MarkFileBacking,
+    is_closed: bool,
 }
 
 impl MarkFile {
@@ -39,10 +49,17 @@ impl MarkFile {
                 "timestamp_field_offset={timestamp_field_offset} must be 8-byte aligned"
             )));
         }
-        if version_field_offset
-            .checked_add(4)
-            .map_or(true, |end| end > timestamp_field_offset)
-        {
+        let version_end = version_field_offset.checked_add(4).ok_or_else(|| {
+            AgronaError::InvalidArgument(format!(
+                "version_field_offset={version_field_offset} + 4 overflows usize"
+            ))
+        })?;
+        if timestamp_field_offset.checked_add(8).is_none() {
+            return Err(AgronaError::InvalidArgument(format!(
+                "timestamp_field_offset={timestamp_field_offset} + 8 overflows usize"
+            )));
+        }
+        if version_end > timestamp_field_offset {
             return Err(AgronaError::InvalidArgument(format!(
                 "version_field_offset={version_field_offset} + 4 must be <= timestamp_field_offset={timestamp_field_offset}"
             )));
@@ -106,15 +123,13 @@ impl MarkFile {
             now_ms,
             version_check,
         )?;
-        let buffer = unsafe { mapped.as_unsafe_buffer() };
 
         Ok(Self {
             version_field_offset,
             timestamp_field_offset,
             mark_file,
-            mapped: Some(mapped),
-            buffer,
-            is_closed: AtomicBool::new(false),
+            backing: MarkFileBacking::Mapped(mapped),
+            is_closed: false,
         })
     }
 
@@ -175,14 +190,12 @@ impl MarkFile {
             thread::sleep(Duration::from_millis(1));
         }
 
-        let buffer = unsafe { mapped.as_unsafe_buffer() };
         Ok(Self {
             version_field_offset,
             timestamp_field_offset,
             mark_file,
-            mapped: Some(mapped),
-            buffer,
-            is_closed: AtomicBool::new(false),
+            backing: MarkFileBacking::Mapped(mapped),
+            is_closed: false,
         })
     }
 
@@ -198,16 +211,12 @@ impl MarkFile {
                 "mapped file too small for mark file offsets".to_string(),
             ));
         }
-        // SAFETY: `mapped` is moved into `Self` and stays alive until `close()` / `drop()`,
-        // which clears `self.buffer = UnsafeBuffer::empty()` before dropping `self.mapped`.
-        let buffer = unsafe { mapped.as_unsafe_buffer() };
         Ok(Self {
             version_field_offset,
             timestamp_field_offset,
             mark_file: PathBuf::new(),
-            mapped: Some(mapped),
-            buffer,
-            is_closed: AtomicBool::new(false),
+            backing: MarkFileBacking::Mapped(mapped),
+            is_closed: false,
         })
     }
 
@@ -223,13 +232,13 @@ impl MarkFile {
                 "buffer too small for mark file offsets".to_string(),
             ));
         }
+        let read_only = !buffer.is_writable();
         Ok(Self {
             version_field_offset,
             timestamp_field_offset,
             mark_file: PathBuf::new(),
-            mapped: None,
-            buffer,
-            is_closed: AtomicBool::new(false),
+            backing: MarkFileBacking::Raw { buffer, read_only },
+            is_closed: false,
         })
     }
 
@@ -249,6 +258,7 @@ impl MarkFile {
         V: FnMut(i32) -> Result<(), AgronaError>,
         F: FnMut(&str),
     {
+        Self::validate_offsets(version_field_offset, timestamp_field_offset)?;
         if directory.is_dir() {
             logger(&format!(
                 "WARN: directory already exists: {}",
@@ -256,10 +266,9 @@ impl MarkFile {
             ));
             if !dir_delete_on_start && mark_file.exists() {
                 let min_off = version_field_offset.min(timestamp_field_offset);
-                let max_end = version_field_offset
-                    .max(timestamp_field_offset)
-                    + 8;
-                let file_len = fs::metadata(mark_file)?.len() as usize;
+                let max_end = version_field_offset.max(timestamp_field_offset) + 8;
+                let file_len =
+                    usize::try_from(fs::metadata(mark_file)?.len()).unwrap_or(usize::MAX);
                 if file_len >= max_end {
                     let mapped = IoUtil::map_existing_file_range(
                         mark_file,
@@ -269,7 +278,19 @@ impl MarkFile {
                     )?;
                     let rel_v = version_field_offset - min_off;
                     let rel_t = timestamp_field_offset - min_off;
-                    if Self::is_active(&mapped, rel_v, rel_t, timeout_ms, now_ms, version_check)? {
+                    let start = Instant::now();
+                    if Self::is_active_with_clock(
+                        &mapped,
+                        rel_v,
+                        rel_t,
+                        timeout_ms,
+                        || {
+                            now_ms.saturating_add(
+                                i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX),
+                            )
+                        },
+                        version_check,
+                    )? {
                         return Err(AgronaError::InvalidState(format!(
                             "active mark file detected: {}",
                             mark_file.display()
@@ -284,30 +305,85 @@ impl MarkFile {
         Ok(())
     }
 
-    pub fn is_active_with_clock<V>(
-        mapped: &dyn AtomicBuffer,
+    fn is_active_impl<B, V>(
+        mapped: &B,
         version_field_offset: usize,
         timestamp_field_offset: usize,
         timeout_ms: i64,
         mut clock_ms: impl FnMut() -> i64,
         version_check: &mut V,
+        allow_poll: bool,
     ) -> Result<bool, AgronaError>
     where
+        B: AtomicBuffer + ?Sized,
         V: FnMut(i32) -> Result<(), AgronaError>,
     {
-        if mapped.capacity() < timestamp_field_offset + 8 {
+        Self::validate_offsets(version_field_offset, timestamp_field_offset)?;
+        let required_end = timestamp_field_offset + 8;
+        if mapped.capacity() < required_end || mapped.capacity() < version_field_offset + 4 {
             return Ok(false);
         }
-        let version = mapped.get_i32_volatile(version_field_offset);
-        if version != 0 {
-            version_check(version)?;
+        let mut version = mapped.get_i32_volatile(version_field_offset);
+        if version == 0 {
+            if mapped.get_i64_volatile(timestamp_field_offset)
+                == Self::ACTIVATION_IN_PROGRESS_TIMESTAMP
+            {
+                return Ok(true);
+            }
+            if !allow_poll {
+                return Err(AgronaError::InvalidState(
+                    "mark file version is 0 (activation not complete)".to_string(),
+                ));
+            }
+            let max_wait_ms = timeout_ms.max(0);
+            let deadline_ms = clock_ms().saturating_add(max_wait_ms);
+            let wall_start = Instant::now();
+            let wall_limit = Duration::from_millis(u64::try_from(max_wait_ms).unwrap_or(u64::MAX));
+            while version == 0 {
+                if mapped.get_i64_volatile(timestamp_field_offset)
+                    == Self::ACTIVATION_IN_PROGRESS_TIMESTAMP
+                {
+                    return Ok(true);
+                }
+                if clock_ms() >= deadline_ms || wall_start.elapsed() >= wall_limit {
+                    return Err(AgronaError::InvalidState(
+                        "timed out waiting for mark file version to become non-zero".to_string(),
+                    ));
+                }
+                thread::sleep(Duration::from_millis(1));
+                version = mapped.get_i32_volatile(version_field_offset);
+            }
         }
+        version_check(version)?;
         let ts = mapped.get_i64_volatile(timestamp_field_offset);
         Ok((clock_ms().saturating_sub(ts)) <= timeout_ms)
     }
 
-    pub fn is_active<V>(
-        mapped: &dyn AtomicBuffer,
+    pub fn is_active_with_clock<B, V>(
+        mapped: &B,
+        version_field_offset: usize,
+        timestamp_field_offset: usize,
+        timeout_ms: i64,
+        clock_ms: impl FnMut() -> i64,
+        version_check: &mut V,
+    ) -> Result<bool, AgronaError>
+    where
+        B: AtomicBuffer + ?Sized,
+        V: FnMut(i32) -> Result<(), AgronaError>,
+    {
+        Self::is_active_impl(
+            mapped,
+            version_field_offset,
+            timestamp_field_offset,
+            timeout_ms,
+            clock_ms,
+            version_check,
+            true,
+        )
+    }
+
+    pub fn is_active<B, V>(
+        mapped: &B,
         version_field_offset: usize,
         timestamp_field_offset: usize,
         timeout_ms: i64,
@@ -315,16 +391,43 @@ impl MarkFile {
         version_check: &mut V,
     ) -> Result<bool, AgronaError>
     where
+        B: AtomicBuffer + ?Sized,
         V: FnMut(i32) -> Result<(), AgronaError>,
     {
-        Self::is_active_with_clock(
+        Self::is_active_impl(
             mapped,
             version_field_offset,
             timestamp_field_offset,
             timeout_ms,
             || now_ms,
             version_check,
+            false,
         )
+    }
+
+    fn map_mark_file_handle(
+        file: &File,
+        _mark_file: &Path,
+        len: usize,
+    ) -> Result<MappedFile, AgronaError> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            MappedFile::map_fd(file.as_raw_fd(), MapMode::ReadWrite, 0, len)
+                .map_err(AgronaError::from)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            MappedFile::map_handle(file.as_raw_handle(), MapMode::ReadWrite, 0, len)
+                .map_err(AgronaError::from)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            IoUtil::map_existing_file_range(_mark_file, MapMode::ReadWrite, 0, len)
+                .map_err(AgronaError::from)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -341,63 +444,86 @@ impl MarkFile {
     where
         V: FnMut(i32) -> Result<(), AgronaError>,
     {
+        Self::validate_offsets(version_field_offset, timestamp_field_offset)?;
+        if total_file_length < timestamp_field_offset + 8 {
+            return Err(AgronaError::InvalidArgument(format!(
+                "total_file_length={total_file_length} < timestamp_field_offset + 8 ({})",
+                timestamp_field_offset + 8
+            )));
+        }
+
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
         if !should_pre_exist {
             opts.create_new(true);
         }
         let file = opts.open(mark_file)?;
-        let current_len = file.metadata()?.len() as usize;
-        let map_len = total_file_length.max(current_len);
-        if current_len < total_file_length {
-            file.set_len(total_file_length as u64)?;
-        }
-        #[cfg(unix)]
-        let mapped = {
-            use std::os::unix::io::AsRawFd;
-            MappedFile::map_fd(file.as_raw_fd(), MapMode::ReadWrite, 0, map_len)?
-        };
-        #[cfg(windows)]
-        let mapped = {
-            use std::os::windows::io::AsRawHandle;
-            MappedFile::map_handle(file.as_raw_handle(), MapMode::ReadWrite, 0, map_len)?
-        };
-        #[cfg(not(any(unix, windows)))]
-        let mapped = {
-            drop(file);
-            IoUtil::map_existing_file_range(mark_file, MapMode::ReadWrite, 0, map_len)?
-        };
-        if should_pre_exist {
-            if mapped.capacity() < timestamp_field_offset + 8 {
-                return Err(AgronaError::InvalidState(
-                    "existing mark file too small".to_string(),
-                ));
-            }
-            let version = mapped.get_i32_volatile(version_field_offset);
-            version_check(version)?;
-            let ts = mapped.get_i64_volatile(timestamp_field_offset);
-            // Strict `<` matching Java `MarkFile.mapNewOrExistingMarkFile`.
-            if (now_ms.saturating_sub(ts)) < timeout_ms {
-                return Err(AgronaError::InvalidState(format!(
-                    "active mark file detected: {}",
-                    mark_file.display()
-                )));
-            }
-            if !mapped.compare_and_set_i64(
-                timestamp_field_offset,
-                ts,
-                Self::ACTIVATION_IN_PROGRESS_TIMESTAMP,
-            ) {
-                return Err(AgronaError::InvalidState(
-                    "concurrent mark file activation detected".to_string(),
-                ));
-            }
-        }
-        if current_len < total_file_length && total_file_length > 0 {
-            mapped.put_u8_plain(total_file_length - 1, 0);
-        }
 
-        Ok(mapped)
+        let result = (|| -> Result<MappedFile, AgronaError> {
+            let current_len = usize::try_from(file.metadata()?.len()).map_err(|_| {
+                AgronaError::InvalidArgument("mark file length overflows usize".to_string())
+            })?;
+
+            let mapped = if should_pre_exist {
+                if current_len < timestamp_field_offset + 8 {
+                    return Err(AgronaError::InvalidState(
+                        "existing mark file too small".to_string(),
+                    ));
+                }
+                let m = Self::map_mark_file_handle(&file, mark_file, current_len)?;
+                let version = m.get_i32_volatile(version_field_offset);
+                version_check(version)?;
+                let ts = m.get_i64_volatile(timestamp_field_offset);
+                // Strict `<` matching Java `MarkFile.mapNewOrExistingMarkFile`.
+                if (now_ms.saturating_sub(ts)) < timeout_ms {
+                    return Err(AgronaError::InvalidState(format!(
+                        "active mark file detected: {}",
+                        mark_file.display()
+                    )));
+                }
+                if !m.compare_and_set_i64(
+                    timestamp_field_offset,
+                    ts,
+                    Self::ACTIVATION_IN_PROGRESS_TIMESTAMP,
+                ) {
+                    return Err(AgronaError::InvalidState(
+                        "concurrent mark file activation detected".to_string(),
+                    ));
+                }
+                if current_len < total_file_length {
+                    drop(m);
+                    file.set_len(total_file_length as u64)?;
+                    Self::map_mark_file_handle(&file, mark_file, total_file_length)?
+                } else {
+                    m
+                }
+            } else {
+                let map_len = total_file_length.max(current_len);
+                if current_len < total_file_length {
+                    file.set_len(total_file_length as u64)?;
+                }
+                Self::map_mark_file_handle(&file, mark_file, map_len)?
+            };
+
+            let map_len = mapped.capacity();
+            let touch_start = if should_pre_exist { current_len } else { 0 };
+            if touch_start < map_len {
+                let mut offset = touch_start;
+                while offset < map_len {
+                    mapped.put_u8_plain(offset, 0);
+                    offset = offset.saturating_add(4096);
+                }
+                mapped.put_u8_plain(map_len - 1, 0);
+            }
+
+            Ok(mapped)
+        })();
+
+        if result.is_err() && !should_pre_exist {
+            drop(file);
+            let _ = fs::remove_file(mark_file);
+        }
+        result
     }
 
     pub fn wait_for_file_mapping<F>(
@@ -412,7 +538,8 @@ impl MarkFile {
     {
         loop {
             if let Ok(meta) = fs::metadata(mark_file) {
-                if (meta.len() as usize) >= min_length && (meta.len() as usize) >= 12 {
+                let len = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+                if len >= min_length && len >= 12 {
                     break;
                 }
             }
@@ -436,36 +563,79 @@ impl MarkFile {
         actual_file: &Path,
         link_filename: &str,
     ) -> io::Result<()> {
+        if link_filename.is_empty()
+            || Path::new(link_filename).file_name() != Some(OsStr::new(link_filename))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "link_filename must be a single file name without path separators",
+            ));
+        }
         let canonical_service = fs::canonicalize(service_dir)?;
         let actual_parent = actual_file
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let canonical_actual_parent = fs::canonicalize(actual_parent)?;
-        let link_file = service_dir.join(link_filename);
+        let link_file = canonical_service.join(link_filename);
 
         if canonical_service == canonical_actual_parent {
             let _ = IoUtil::delete_if_exists(&link_file)?;
         } else {
+            let ascii_bytes: Vec<u8> = canonical_actual_parent
+                .to_string_lossy()
+                .chars()
+                .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+                .collect();
             let mut f = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
                 .open(&link_file)?;
-            let parent_str = canonical_actual_parent.to_string_lossy();
-            f.write_all(parent_str.as_bytes())?;
+            f.write_all(&ascii_bytes)?;
         }
         Ok(())
     }
 
     #[inline]
+    fn active_buffer(&self) -> &dyn AtomicBuffer {
+        assert!(!self.is_closed, "mark file is closed");
+        match &self.backing {
+            MarkFileBacking::Mapped(mapped) => mapped,
+            MarkFileBacking::Raw { buffer, .. } => buffer,
+            MarkFileBacking::Closed => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn writable_buffer(&self) -> &dyn AtomicBuffer {
+        assert!(!self.is_closed, "mark file is closed");
+        match &self.backing {
+            MarkFileBacking::Mapped(mapped) => {
+                assert!(mapped.is_writable(), "mark file mapping is read-only");
+                mapped
+            }
+            MarkFileBacking::Raw { buffer, read_only } => {
+                assert!(
+                    !*read_only && buffer.is_writable(),
+                    "mark file buffer is read-only"
+                );
+                buffer
+            }
+            MarkFileBacking::Closed => unreachable!(),
+        }
+    }
+
+    #[inline]
     pub fn signal_ready(&self, version: i32) {
-        self.buffer.put_i32_release(self.version_field_offset, version);
+        self.writable_buffer()
+            .put_i32_release(self.version_field_offset, version);
     }
 
     #[inline]
     pub fn version_volatile(&self) -> i32 {
-        self.buffer.get_i32_volatile(self.version_field_offset)
+        self.active_buffer()
+            .get_i32_volatile(self.version_field_offset)
     }
 
     #[inline]
@@ -475,12 +645,13 @@ impl MarkFile {
 
     #[inline]
     pub fn version_weak(&self) -> i32 {
-        self.buffer.get_i32_plain(self.version_field_offset)
+        self.active_buffer()
+            .get_i32_plain(self.version_field_offset)
     }
 
     #[inline]
     pub fn timestamp_release(&self, timestamp_ms: i64) {
-        self.buffer
+        self.writable_buffer()
             .put_i64_release(self.timestamp_field_offset, timestamp_ms);
     }
 
@@ -491,7 +662,8 @@ impl MarkFile {
 
     #[inline]
     pub fn timestamp_volatile(&self) -> i64 {
-        self.buffer.get_i64_volatile(self.timestamp_field_offset)
+        self.active_buffer()
+            .get_i64_volatile(self.timestamp_field_offset)
     }
 
     #[inline]
@@ -501,12 +673,16 @@ impl MarkFile {
 
     #[inline]
     pub fn timestamp_weak(&self) -> i64 {
-        self.buffer.get_i64_plain(self.timestamp_field_offset)
+        self.active_buffer()
+            .get_i64_plain(self.timestamp_field_offset)
     }
 
     #[inline]
     pub fn mapped_file(&self) -> Option<&MappedFile> {
-        self.mapped.as_ref()
+        match &self.backing {
+            MarkFileBacking::Mapped(mapped) => Some(mapped),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -517,8 +693,22 @@ impl MarkFile {
     }
 
     #[inline]
-    pub fn buffer(&self) -> &UnsafeBuffer {
-        &self.buffer
+    pub fn buffer(&self) -> &dyn AtomicBuffer {
+        self.active_buffer()
+    }
+
+    /// Returns a non-owning `UnsafeBuffer` view into this mark file's backing storage.
+    ///
+    /// # Safety
+    /// The returned `UnsafeBuffer` must not outlive `self` or be used after `close()`.
+    #[inline]
+    pub unsafe fn as_unsafe_buffer(&self) -> UnsafeBuffer {
+        assert!(!self.is_closed, "mark file is closed");
+        match &self.backing {
+            MarkFileBacking::Mapped(mapped) => unsafe { mapped.as_unsafe_buffer() },
+            MarkFileBacking::Raw { buffer, .. } => *buffer,
+            MarkFileBacking::Closed => unreachable!(),
+        }
     }
 
     #[inline]
@@ -528,17 +718,13 @@ impl MarkFile {
 
     #[inline]
     pub fn is_closed(&self) -> bool {
-        self.is_closed.load(Ordering::Acquire)
+        self.is_closed
     }
 
     pub fn close(&mut self) {
-        if self
-            .is_closed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-        {
-            self.buffer = UnsafeBuffer::empty();
-            self.mapped = None;
+        if !self.is_closed {
+            self.is_closed = true;
+            self.backing = MarkFileBacking::Closed;
         }
     }
 

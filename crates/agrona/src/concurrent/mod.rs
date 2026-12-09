@@ -31,7 +31,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 #[cfg(feature = "alloc")]
-use crate::buffer::UnsafeBuffer;
+use crate::buffer::UnsafeBufferRef;
 #[cfg(feature = "std")]
 use crate::concurrent::status::AtomicCounter;
 #[cfg(feature = "std")]
@@ -71,9 +71,26 @@ pub use shutdown_barrier::ShutdownSignalBarrier;
 pub use snowflake::{IdGenerator, SnowflakeIdGenerator};
 
 /// Cache-line aligned wrapper preventing false sharing on hot atomic fields.
-/// Uses 128-byte alignment on `aarch64` (Apple Silicon / Neoverse) and 64-byte alignment elsewhere.
-#[cfg_attr(target_arch = "aarch64", repr(align(128)))]
-#[cfg_attr(not(target_arch = "aarch64"), repr(align(64)))]
+/// Uses 128-byte alignment on `aarch64`, `x86_64`, `powerpc64`, and `s390x` to defeat 2-line
+/// adjacent spatial prefetchers / large L1 cache lines, and 64-byte alignment elsewhere.
+#[cfg_attr(
+    any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ),
+    repr(align(128))
+)]
+#[cfg_attr(
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )),
+    repr(align(64))
+)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct CachePadded<T>(pub T);
 
@@ -111,7 +128,7 @@ pub trait MessageHandler {
     fn on_message(
         &mut self,
         msg_type_id: i32,
-        buffer: &UnsafeBuffer,
+        buffer: UnsafeBufferRef<'_>,
         index: usize,
         length: usize,
     );
@@ -120,13 +137,13 @@ pub trait MessageHandler {
 #[cfg(feature = "alloc")]
 impl<F> MessageHandler for F
 where
-    F: FnMut(i32, &UnsafeBuffer, usize, usize),
+    F: FnMut(i32, UnsafeBufferRef<'_>, usize, usize),
 {
     #[inline]
     fn on_message(
         &mut self,
         msg_type_id: i32,
-        buffer: &UnsafeBuffer,
+        buffer: UnsafeBufferRef<'_>,
         index: usize,
         length: usize,
     ) {
@@ -150,7 +167,7 @@ pub trait ControlledMessageHandler {
     fn on_message(
         &mut self,
         msg_type_id: i32,
-        buffer: &UnsafeBuffer,
+        buffer: UnsafeBufferRef<'_>,
         index: usize,
         length: usize,
     ) -> Action;
@@ -159,13 +176,13 @@ pub trait ControlledMessageHandler {
 #[cfg(feature = "alloc")]
 impl<F> ControlledMessageHandler for F
 where
-    F: FnMut(i32, &UnsafeBuffer, usize, usize) -> Action,
+    F: FnMut(i32, UnsafeBufferRef<'_>, usize, usize) -> Action,
 {
     #[inline]
     fn on_message(
         &mut self,
         msg_type_id: i32,
-        buffer: &UnsafeBuffer,
+        buffer: UnsafeBufferRef<'_>,
         index: usize,
         length: usize,
     ) -> Action {

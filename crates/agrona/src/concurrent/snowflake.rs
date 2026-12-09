@@ -33,6 +33,7 @@ pub struct SnowflakeIdGenerator<C: EpochClock = SystemEpochClock> {
     sequence_bits: u32,
     max_node_id: i64,
     max_sequence: i64,
+    max_timestamp: i64,
     node_bits: u64,
     timestamp_offset_ms: i64,
     clock: C,
@@ -94,6 +95,15 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
             )));
         }
 
+        let ts_bits = 63 - node_id_and_sequence_bits;
+        let max_timestamp = ((1u64 << ts_bits) - 1) as i64;
+        let rel_now = now_ms - timestamp_offset_ms;
+        if rel_now > max_timestamp {
+            return Err(AgronaError::InvalidArgument(format!(
+                "relative timestamp {rel_now} exceeds {ts_bits}-bit range"
+            )));
+        }
+
         let max_sequence = (1i64 << sequence_bits) - 1;
         let node_bits = (node_id as u64) << sequence_bits;
 
@@ -103,6 +113,7 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
             sequence_bits,
             max_node_id,
             max_sequence,
+            max_timestamp,
             node_bits,
             timestamp_offset_ms,
             clock,
@@ -144,64 +155,23 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
         id & self.max_sequence
     }
 
-    /// Generates the next unique ID, spinning if sequence overflows within a millisecond or
-    /// if the clock steps backward past sequence capacity, matching Java Agrona's protocol.
-    #[inline]
-    pub fn next_id(&self) -> i64 {
+    #[inline(always)]
+    fn next_id_inner(&self, cancel: Option<&AtomicBool>) -> Result<i64, AgronaError> {
         let max_seq = self.max_sequence as u64;
         let mut old_ts_seq = self.timestamp_sequence.load(Ordering::Acquire);
         loop {
-            let ts = self.clock.time() - self.timestamp_offset_ms;
-            let old_ts = (old_ts_seq >> self.node_id_and_sequence_bits) as i64;
-
-            if ts > old_ts {
-                let new_ts_seq = (ts as u64) << self.node_id_and_sequence_bits;
-                match self.timestamp_sequence.compare_exchange(
-                    old_ts_seq,
-                    new_ts_seq,
-                    Ordering::AcqRel,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => return (new_ts_seq | self.node_bits) as i64,
-                    Err(observed) => {
-                        old_ts_seq = observed;
-                    }
-                }
-            } else {
-                let old_seq = old_ts_seq & max_seq;
-                if old_seq < max_seq {
-                    let new_ts_seq = old_ts_seq + 1;
-                    match self.timestamp_sequence.compare_exchange(
-                        old_ts_seq,
-                        new_ts_seq,
-                        Ordering::AcqRel,
-                        Ordering::Relaxed,
-                    ) {
-                        Ok(_) => return (new_ts_seq | self.node_bits) as i64,
-                        Err(observed) => {
-                            old_ts_seq = observed;
-                        }
-                    }
-                } else {
-                    old_ts_seq = self.timestamp_sequence.load(Ordering::Acquire);
-                }
+            let ts = self.clock.time().saturating_sub(self.timestamp_offset_ms);
+            if ts > self.max_timestamp {
+                return Err(AgronaError::InvalidState(format!(
+                    "timestamp {ts} exceeds maximum Snowflake timestamp {}",
+                    self.max_timestamp
+                )));
             }
-
-            ThreadHints::on_spin_wait();
-        }
-    }
-
-    /// Cancellable variant of [`Self::next_id`] that returns `Err` if `cancel` becomes `true`.
-    pub fn next_id_cancellable(&self, cancel: &AtomicBool) -> Result<i64, AgronaError> {
-        let max_seq = self.max_sequence as u64;
-        let mut old_ts_seq = self.timestamp_sequence.load(Ordering::Acquire);
-        loop {
-            let ts = self.clock.time() - self.timestamp_offset_ms;
             let old_ts = (old_ts_seq >> self.node_id_and_sequence_bits) as i64;
 
             if ts > old_ts {
                 let new_ts_seq = (ts as u64) << self.node_id_and_sequence_bits;
-                match self.timestamp_sequence.compare_exchange(
+                match self.timestamp_sequence.compare_exchange_weak(
                     old_ts_seq,
                     new_ts_seq,
                     Ordering::AcqRel,
@@ -216,7 +186,7 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
                 let old_seq = old_ts_seq & max_seq;
                 if old_seq < max_seq {
                     let new_ts_seq = old_ts_seq + 1;
-                    match self.timestamp_sequence.compare_exchange(
+                    match self.timestamp_sequence.compare_exchange_weak(
                         old_ts_seq,
                         new_ts_seq,
                         Ordering::AcqRel,
@@ -232,13 +202,31 @@ impl<C: EpochClock> SnowflakeIdGenerator<C> {
                 }
             }
 
-            if cancel.load(Ordering::Acquire) {
-                return Err(AgronaError::InvalidState(
-                    "SnowflakeIdGenerator cancelled while spinning".to_string(),
-                ));
+            if let Some(flag) = cancel {
+                if flag.load(Ordering::Acquire) {
+                    return Err(AgronaError::InvalidState(
+                        "SnowflakeIdGenerator cancelled while spinning".to_string(),
+                    ));
+                }
             }
             ThreadHints::on_spin_wait();
         }
+    }
+
+    /// Generates the next unique ID, spinning if sequence overflows within a millisecond or
+    /// if the clock steps backward past sequence capacity, matching Java Agrona's protocol.
+    ///
+    /// Panics if the clock exceeds the configured relative timestamp bit width.
+    #[inline]
+    pub fn next_id(&self) -> i64 {
+        self.next_id_inner(None).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Cancellable variant of [`Self::next_id`] that returns `Err` if `cancel` becomes `true` or
+    /// the clock exceeds the configured relative timestamp bit width.
+    #[inline]
+    pub fn next_id_cancellable(&self, cancel: &AtomicBool) -> Result<i64, AgronaError> {
+        self.next_id_inner(Some(cancel))
     }
 }
 

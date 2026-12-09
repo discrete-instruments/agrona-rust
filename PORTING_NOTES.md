@@ -1,9 +1,9 @@
-# Agrona Rust Port (`agrona` v2.11.0)
+# Agrona Rust Port (`agrona` v3.0.0)
 
 Full Rust port of Real Logic Agrona (`2.8.0-SNAPSHOT`), keeping the original Java repository intact alongside the Cargo workspace (`Cargo.toml` + `crates/`).
 
 ## Workspace Crates & Tooling
-- `crates/agrona`: Core library (zero external dependencies; Unix POSIX + Windows Win32 FFI via `src/sys.rs`; `std`, `alloc`, `--no-default-features` pure `core`, and `disable-bounds-checks` Cargo features; crate `README.md`, runnable doc-tests, and `examples/`).
+- `crates/agrona`: Core library (zero external dependencies; Unix POSIX + Windows Win32 FFI via `src/sys.rs`; `std`, `alloc`, and `--no-default-features` pure `core` Cargo features; crate `README.md`, runnable doc-tests, and `examples/`).
 - `crates/agrona-cli` (`agrona-inspect`): Read-only shared-memory and off-heap IPC inspector (`mark-file`, `error-log`, `counters`, `ring-buffer`, `broadcast`, `hexdump`).
 - `crates/agrona-concurrency-tests`: Multi-threaded stress suite porting all 20 JCStress tests (`SnowflakeIdGenerator`, `UnsafeBuffer`, `ManyToOneRingBuffer`, `OneToOneRingBuffer`) plus sustained queue, broadcast, counters, and error-log stress tests.
 - `crates/agrona-benchmarks`: Microbenchmark runner (`--quick`, `--mt-only`, or full) porting all 8 JMH benchmarks, hardware CRC, collection, ring-buffer, and 7 multi-threaded contention benchmarks.
