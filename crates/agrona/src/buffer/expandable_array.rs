@@ -2,7 +2,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
-use crate::buffer::{calculate_expansion, impl_buffer_cmp_hash, DirectBuffer, MutableDirectBuffer};
+use crate::buffer::{calculate_expansion, DirectBuffer, MutableDirectBuffer};
 
 /// Heap-backed expandable buffer growing by 1.5× matching `org.agrona.ExpandableArrayBuffer`.
 #[derive(Debug, Clone)]

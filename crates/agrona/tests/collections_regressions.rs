@@ -498,9 +498,19 @@ fn test_caches_fifo_and_lru_semantics() {
 
 #[test]
 fn test_entry_apis_single_probe_compute_retain_and_cache_padded_alignment() {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    ))]
     assert_eq!(core::mem::align_of::<CachePadded<u64>>(), 128);
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        target_arch = "powerpc64",
+        target_arch = "s390x"
+    )))]
     assert_eq!(core::mem::align_of::<CachePadded<u64>>(), 64);
 
     // Prim2PrimHashMap single-probe compute_if_absent / compute_if_present / compute / merge

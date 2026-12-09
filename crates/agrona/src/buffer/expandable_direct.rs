@@ -3,7 +3,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::bit_util::CACHE_LINE_LENGTH;
-use crate::buffer::{calculate_expansion, impl_buffer_cmp_hash, DirectBuffer, MutableDirectBuffer};
+use crate::buffer::{calculate_expansion, DirectBuffer, MutableDirectBuffer};
 
 #[repr(align(64))]
 struct Align64;

@@ -16,6 +16,7 @@ env:
 jobs:
   release:
     name: Release java snapshot artifacts
+    if: github.repository == 'aeron-io/agrona'
     permissions:
       contents: write
       packages: write

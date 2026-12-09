@@ -2,8 +2,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::buffer::{
-    check_bounds, impl_buffer_cmp_hash, AtomicBuffer, DirectBuffer, MutableDirectBuffer,
-    ATOMIC_ALIGNMENT,
+    check_bounds, AtomicBuffer, DirectBuffer, MutableDirectBuffer, ATOMIC_ALIGNMENT,
 };
 
 #[repr(align(8))]

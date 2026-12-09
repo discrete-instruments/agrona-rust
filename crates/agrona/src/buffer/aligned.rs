@@ -4,9 +4,7 @@ use core::ops::{Deref, DerefMut};
 use core::ptr::NonNull;
 
 use crate::bit_util::{BitUtil, CACHE_LINE_LENGTH};
-use crate::buffer::{
-    impl_buffer_cmp_hash, AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer,
-};
+use crate::buffer::{AtomicBuffer, DirectBuffer, MutableDirectBuffer, UnsafeBuffer};
 use crate::error::AgronaError;
 
 /// Exact-size, zero-initialized, cache-line aligned off-heap buffer with RAII deallocation.

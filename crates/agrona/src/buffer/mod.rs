@@ -32,8 +32,6 @@ macro_rules! impl_buffer_cmp_hash {
     )+};
 }
 
-pub(crate) use impl_buffer_cmp_hash;
-
 pub mod aligned;
 pub mod ascii_sequence_view;
 pub mod expandable_array;

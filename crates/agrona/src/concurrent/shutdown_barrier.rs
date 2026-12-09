@@ -306,7 +306,7 @@ impl ShutdownSignalBarrier {
                 ))]
                 unsafe {
                     let mut sa: crate::sys::unix::SigAction = core::mem::zeroed();
-                    sa.sa_handler = os_signal_handler as usize;
+                    sa.sa_handler = os_signal_handler as *const () as usize;
                     sa.sa_flags = crate::sys::unix::SA_RESTART;
                     if crate::sys::unix::sigaction(
                         crate::sys::unix::SIGINT,
